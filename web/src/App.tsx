@@ -139,7 +139,7 @@ export default function App() {
             <MusicWizard
               aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
               onStart={handleStart}
-              onManualMode={() => setManualMode(false)}
+              onManualMode={() => setManualMode(true)}
             />
           )
         ) : view === 'chat' ? (

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import type { MusicConfigCard, MusicConfig, MusicPreset } from '../types';
 import { api } from '../api';
 import { MusicToolbar } from '../components/MusicToolbar';
@@ -20,8 +20,15 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode }: Props) {
   const [cards, setCards] = useState<MusicConfigCard[]>([]);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [language, setLanguage] = useState(() => localStorage.getItem('music-language') || 'English');
+  const timeoutsRef = useRef<ReturnType<typeof setTimeout>[]>([]);
 
   const selectedCard = cards.find((c) => c.id === selectedCardId) ?? null;
+
+  useEffect(() => {
+    return () => {
+      timeoutsRef.current.forEach(clearTimeout);
+    };
+  }, []);
 
   useEffect(() => {
     function handleKey(e: KeyboardEvent) {
@@ -85,12 +92,14 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode }: Props) {
             setCards((prev) => prev.map((c) => c.id === id ? { ...c, generating: false } : c));
             return;
           }
-          setTimeout(poll, 3000);
+          const tid = setTimeout(poll, 3000);
+          timeoutsRef.current.push(tid);
         } catch {
           setCards((prev) => prev.map((c) => c.id === id ? { ...c, generating: false } : c));
         }
       };
-      setTimeout(poll, 2000);
+      const initialTid = setTimeout(poll, 2000);
+      timeoutsRef.current.push(initialTid);
     } catch {
       setCards((prev) => prev.map((c) => c.id === id ? { ...c, generating: false } : c));
     }

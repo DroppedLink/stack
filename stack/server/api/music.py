@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import re
-import uuid
+import shutil
 from pathlib import Path
 
 import httpx
@@ -40,7 +40,8 @@ When you have enough information to create a song configuration, output it as a 
   "tempo": "120",
   "mood": "Upbeat",
   "instrumentation": "Acoustic guitar, soft drums",
-  "duration": 180
+  "duration": 180,
+  "language": "English"
 }
 <<END>>
 
@@ -113,7 +114,7 @@ async def generate_music(data: dict):
     gen_dir = Path("generations")
     gen_dir.mkdir(exist_ok=True)
 
-    asyncio.create_task(_run_generation(generation.id, prompt, gen_dir))
+    asyncio.create_task(_run_generation(generation.id, prompt, gen_dir, endpoint))
 
     return {"status": "started", "id": generation.id}
 
@@ -156,14 +157,14 @@ def _build_acestep_prompt(config: MusicConfig) -> str:
     return "\n".join(parts)
 
 
-async def _run_generation(gen_id: str, prompt: str, gen_dir: Path):
+async def _run_generation(gen_id: str, prompt: str, gen_dir: Path, acestep_base: str):
     """Run ACE-Step generation in background via Gradio API."""
     try:
         await _db.update_music_generation_status(gen_id, "generating")
 
         async with httpx.AsyncClient(timeout=600) as client:
             resp = await client.post(
-                f"http://localhost:7861/gradio_api/call/generate_music",
+                f"{acestep_base}/gradio_api/call/generate_music",
                 json={"data": [prompt, "", 42, 1, 30]},
                 timeout=60,
             )
@@ -177,7 +178,7 @@ async def _run_generation(gen_id: str, prompt: str, gen_dir: Path):
             output_path = gen_dir / f"{gen_id}.wav"
             async with client.stream(
                 "GET",
-                f"http://localhost:7861/gradio_api/call/generate_music/{event_id}",
+                f"{acestep_base}/gradio_api/call/generate_music/{event_id}",
                 timeout=600,
             ) as stream:
                 async for line in stream.aiter_lines():
@@ -190,7 +191,6 @@ async def _run_generation(gen_id: str, prompt: str, gen_dir: Path):
                                 if isinstance(result, dict) and "url" in result:
                                     src_path = result["url"].lstrip("/").replace("file=", "")
                                     if Path(src_path).exists():
-                                        import shutil
                                         shutil.copy2(src_path, output_path)
                                         await _db.update_music_generation_status(
                                             gen_id, "completed", str(output_path)
@@ -212,7 +212,7 @@ async def _run_generation(gen_id: str, prompt: str, gen_dir: Path):
 @router.post("/music/chat")
 async def music_chat(request: MusicChatRequest):
     """Stream LLM chat with web search/scrape tools for music assistance."""
-    system = SYSTEM_PROMPT
+    system = SYSTEM_PROMPT.replace("Always respond in English", f"Always respond in {request.language}")
 
     messages = [{"role": "system", "content": system}]
 
