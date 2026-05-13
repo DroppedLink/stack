@@ -9,6 +9,7 @@ import { ResourcePlanner } from './views/ResourcePlanner';
 import { SystemMonitor } from './views/SystemMonitor';
 import { VoiceStudio } from './views/VoiceStudio';
 import { MusicStudio } from './views/MusicStudio';
+import { MusicWizard } from './views/MusicWizard';
 import { HelpHub } from './views/HelpHub';
 import { ChatView } from './views/ChatView';
 
@@ -29,6 +30,7 @@ export default function App() {
   const [view, setView] = useState<View>('overview');
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [selectedModel, setSelectedModel] = useState<ModelInfo | null>(null);
+  const [manualMode, setManualMode] = useState(false);
   const { status } = useWebSocket('/ws');
 
   const refreshModels = useCallback(async () => {
@@ -129,9 +131,17 @@ export default function App() {
             ttsRunning={models.some((m) => m.id === 'f5-tts' && m.status === 'running')}
           />
         ) : view === 'music' ? (
-          <MusicStudio
-            aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
-          />
+          manualMode ? (
+            <MusicStudio
+              aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
+            />
+          ) : (
+            <MusicWizard
+              aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
+              onStart={handleStart}
+              onManualMode={() => setManualMode(false)}
+            />
+          )
         ) : view === 'chat' ? (
           <ChatView
             llmRunning={models.some((m) => m.id === 'qwen-122b' && m.status === 'running')}
@@ -145,6 +155,14 @@ export default function App() {
           <SystemMonitor status={status} />
         )}
       </main>
+      {manualMode && view === 'music' && (
+        <button
+          onClick={() => setManualMode(false)}
+          className="fixed bottom-6 right-6 z-50 rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white shadow-lg hover:bg-violet-500 transition-colors"
+        >
+          Wizard Mode
+        </button>
+      )}
     </div>
   );
 }
