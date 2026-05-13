@@ -173,3 +173,39 @@ class RequestLogEntry(BaseModel):
     latency_ms: float
     status: str
     error_message: str = ""
+
+
+class MusicConfig(BaseModel):
+    title: str = "Untitled"
+    lyrics: str = ""
+    genre: str = ""
+    sub_style: str = ""
+    tempo: str = "120"
+    mood: str = ""
+    instrumentation: str = ""
+    duration: int = 180
+    language: str = "English"
+
+
+class MusicPreset(BaseModel):
+    id: str = ""
+    name: str = ""
+    config: MusicConfig = MusicConfig()
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class MusicGeneration(BaseModel):
+    id: str = ""
+    config: MusicConfig = MusicConfig()
+    audio_path: str | None = None
+    status: str = "pending"
+    created_at: str = ""
+    starred: bool = False
+    tags: list[str] = []
+
+
+class MusicChatRequest(BaseModel):
+    messages: list[dict]
+    language: str = "English"
+    selected_config: MusicConfig | None = None
