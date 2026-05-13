@@ -104,7 +104,10 @@ async def delete_preset(preset_id: str):
 async def generate_music(data: dict):
     config = MusicConfig(**data.get("config", data))
 
-    endpoint = _get_service_endpoint("ace-step")
+    try:
+        endpoint = _get_service_endpoint("ace-step")
+    except Exception:
+        endpoint = None
     if not endpoint:
         raise HTTPException(409, "ACE-Step service is not running. Start it first.")
 
