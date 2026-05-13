@@ -70,6 +70,44 @@ CREATE TABLE IF NOT EXISTS ambient_tracks (
 )
 """
 
+CREATE_MUSIC_PRESETS = """
+CREATE TABLE IF NOT EXISTS music_presets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    title TEXT DEFAULT '',
+    lyrics TEXT DEFAULT '',
+    genre TEXT DEFAULT '',
+    sub_style TEXT DEFAULT '',
+    tempo TEXT DEFAULT '120',
+    mood TEXT DEFAULT '',
+    instrumentation TEXT DEFAULT '',
+    duration INTEGER DEFAULT 180,
+    language TEXT DEFAULT 'English',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+"""
+
+CREATE_MUSIC_HISTORY = """
+CREATE TABLE IF NOT EXISTS music_history (
+    id TEXT PRIMARY KEY,
+    title TEXT DEFAULT '',
+    lyrics TEXT DEFAULT '',
+    genre TEXT DEFAULT '',
+    sub_style TEXT DEFAULT '',
+    tempo TEXT DEFAULT '120',
+    mood TEXT DEFAULT '',
+    instrumentation TEXT DEFAULT '',
+    duration INTEGER DEFAULT 180,
+    language TEXT DEFAULT 'English',
+    audio_path TEXT,
+    status TEXT DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    starred INTEGER DEFAULT 0,
+    tags TEXT DEFAULT '[]'
+)
+"""
+
 
 class Database:
     def __init__(self, db_path: str = "stack.db"):
@@ -84,6 +122,8 @@ class Database:
         await self._conn.execute(CREATE_GENERATION_HISTORY)
         await self._conn.execute(CREATE_PRONUNCIATION_DICT)
         await self._conn.execute(CREATE_AMBIENT_TRACKS)
+        await self._conn.execute(CREATE_MUSIC_PRESETS)
+        await self._conn.execute(CREATE_MUSIC_HISTORY)
         await self._conn.commit()
 
     async def close(self):
@@ -341,3 +381,145 @@ class Database:
     async def delete_ambient_track(self, track_id: str):
         await self._conn.execute("DELETE FROM ambient_tracks WHERE id = ?", (track_id,))
         await self._conn.commit()
+
+    # --- Music Presets ---
+
+    async def save_music_preset(self, name: str, config: "MusicConfig") -> "MusicPreset":
+        from stack.models import MusicPreset
+        preset_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        await self._conn.execute(
+            """INSERT INTO music_presets
+               (id, name, title, lyrics, genre, sub_style, tempo, mood,
+                instrumentation, duration, language, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (preset_id, name, config.title, config.lyrics, config.genre,
+             config.sub_style, config.tempo, config.mood, config.instrumentation,
+             config.duration, config.language, now, now),
+        )
+        await self._conn.commit()
+        return MusicPreset(id=preset_id, name=name, config=config, created_at=now, updated_at=now)
+
+    async def list_music_presets(self) -> list["MusicPreset"]:
+        from stack.models import MusicPreset, MusicConfig
+        cursor = await self._conn.execute("SELECT * FROM music_presets ORDER BY name")
+        rows = await cursor.fetchall()
+        return [self._row_to_music_preset(r) for r in rows]
+
+    async def get_music_preset(self, preset_id: str) -> "MusicPreset | None":
+        cursor = await self._conn.execute(
+            "SELECT * FROM music_presets WHERE id = ?", (preset_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_music_preset(row) if row else None
+
+    async def update_music_preset(self, preset_id: str, name: str | None = None,
+                                   config: "MusicConfig | None" = None) -> "MusicPreset | None":
+        from stack.models import MusicConfig
+        now = datetime.now(timezone.utc).isoformat()
+        if name is not None:
+            await self._conn.execute(
+                "UPDATE music_presets SET name = ?, updated_at = ? WHERE id = ?",
+                (name, now, preset_id),
+            )
+        if config is not None:
+            await self._conn.execute(
+                """UPDATE music_presets
+                   SET title=?, lyrics=?, genre=?, sub_style=?, tempo=?,
+                       mood=?, instrumentation=?, duration=?, language=?, updated_at=?
+                   WHERE id = ?""",
+                (config.title, config.lyrics, config.genre, config.sub_style,
+                 config.tempo, config.mood, config.instrumentation, config.duration,
+                 config.language, now, preset_id),
+            )
+        await self._conn.commit()
+        return await self.get_music_preset(preset_id)
+
+    async def delete_music_preset(self, preset_id: str):
+        await self._conn.execute(
+            "DELETE FROM music_presets WHERE id = ?", (preset_id,)
+        )
+        await self._conn.commit()
+
+    @staticmethod
+    def _row_to_music_preset(row) -> "MusicPreset":
+        from stack.models import MusicPreset, MusicConfig
+        return MusicPreset(
+            id=row["id"],
+            name=row["name"],
+            config=MusicConfig(
+                title=row["title"] or "",
+                lyrics=row["lyrics"] or "",
+                genre=row["genre"] or "",
+                sub_style=row["sub_style"] or "",
+                tempo=row["tempo"] or "120",
+                mood=row["mood"] or "",
+                instrumentation=row["instrumentation"] or "",
+                duration=row["duration"] or 180,
+                language=row["language"] or "English",
+            ),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    # --- Music History ---
+
+    async def save_music_generation(self, config: "MusicConfig") -> "MusicGeneration":
+        from stack.models import MusicGeneration
+        gen_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        await self._conn.execute(
+            """INSERT INTO music_history
+               (id, title, lyrics, genre, sub_style, tempo, mood,
+                instrumentation, duration, language, status, created_at, starred, tags)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, '[]')""",
+            (gen_id, config.title, config.lyrics, config.genre, config.sub_style,
+             config.tempo, config.mood, config.instrumentation, config.duration,
+             config.language, now),
+        )
+        await self._conn.commit()
+        return MusicGeneration(id=gen_id, config=config, created_at=now)
+
+    async def get_music_generation(self, gen_id: str) -> "MusicGeneration | None":
+        cursor = await self._conn.execute(
+            "SELECT * FROM music_history WHERE id = ?", (gen_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_music_generation(row) if row else None
+
+    async def update_music_generation_status(self, gen_id: str, status: str,
+                                              audio_path: str | None = None):
+        if audio_path is not None:
+            await self._conn.execute(
+                "UPDATE music_history SET status = ?, audio_path = ? WHERE id = ?",
+                (status, audio_path, gen_id),
+            )
+        else:
+            await self._conn.execute(
+                "UPDATE music_history SET status = ? WHERE id = ?",
+                (status, gen_id),
+            )
+        await self._conn.commit()
+
+    @staticmethod
+    def _row_to_music_generation(row) -> "MusicGeneration":
+        from stack.models import MusicGeneration, MusicConfig
+        return MusicGeneration(
+            id=row["id"],
+            config=MusicConfig(
+                title=row["title"] or "",
+                lyrics=row["lyrics"] or "",
+                genre=row["genre"] or "",
+                sub_style=row["sub_style"] or "",
+                tempo=row["tempo"] or "120",
+                mood=row["mood"] or "",
+                instrumentation=row["instrumentation"] or "",
+                duration=row["duration"] or 180,
+                language=row["language"] or "English",
+            ),
+            audio_path=row["audio_path"],
+            status=row["status"],
+            created_at=row["created_at"],
+            starred=bool(row["starred"]),
+            tags=json.loads(row["tags"]) if row["tags"] else [],
+        )
