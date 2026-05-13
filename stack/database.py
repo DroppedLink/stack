@@ -1,0 +1,343 @@
+import json
+import uuid
+
+import aiosqlite
+
+import re
+from datetime import datetime, timezone
+
+from stack.models import (
+    Backend,
+    GenerationRecord,
+    ModelInfo,
+    ModelStatus,
+    ModelType,
+    PronunciationEntry,
+)
+
+CREATE_TABLE = """
+CREATE TABLE IF NOT EXISTS models (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    path TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    size_disk INTEGER DEFAULT 0,
+    estimated_vram INTEGER DEFAULT 0,
+    quantization TEXT DEFAULT '',
+    parameters TEXT DEFAULT '',
+    status TEXT DEFAULT 'available',
+    endpoint TEXT DEFAULT '',
+    priority INTEGER DEFAULT 5,
+    capabilities TEXT DEFAULT '[]'
+)
+"""
+
+CREATE_GENERATION_HISTORY = """
+CREATE TABLE IF NOT EXISTS generation_history (
+    id TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    preset_id TEXT,
+    ref_text TEXT DEFAULT '',
+    params TEXT DEFAULT '{}',
+    audio_path TEXT,
+    created_at TEXT NOT NULL,
+    starred INTEGER DEFAULT 0,
+    duration_seconds REAL DEFAULT 0,
+    tags TEXT DEFAULT '[]'
+)
+"""
+
+CREATE_PRONUNCIATION_DICT = """
+CREATE TABLE IF NOT EXISTS pronunciation_dict (
+    id TEXT PRIMARY KEY,
+    word TEXT NOT NULL UNIQUE,
+    replacement TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+)
+"""
+
+CREATE_AMBIENT_TRACKS = """
+CREATE TABLE IF NOT EXISTS ambient_tracks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    category TEXT DEFAULT '',
+    file_path TEXT NOT NULL,
+    duration_seconds REAL DEFAULT 0,
+    volume REAL DEFAULT 0.3,
+    created_at TEXT NOT NULL
+)
+"""
+
+
+class Database:
+    def __init__(self, db_path: str = "stack.db"):
+        self.db_path = db_path
+        self._conn: aiosqlite.Connection | None = None
+
+    async def connect(self):
+        self._conn = await aiosqlite.connect(self.db_path)
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL")
+        await self._conn.execute(CREATE_TABLE)
+        await self._conn.execute(CREATE_GENERATION_HISTORY)
+        await self._conn.execute(CREATE_PRONUNCIATION_DICT)
+        await self._conn.execute(CREATE_AMBIENT_TRACKS)
+        await self._conn.commit()
+
+    async def close(self):
+        if self._conn:
+            await self._conn.close()
+            self._conn = None
+
+    async def upsert_model(self, model: ModelInfo):
+        await self._conn.execute(
+            """INSERT OR REPLACE INTO models
+               (id, name, type, path, backend, size_disk, estimated_vram,
+                quantization, parameters, status, endpoint, priority, capabilities)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                model.id, model.name, model.type.value, model.path,
+                model.backend.value, model.size_disk, model.estimated_vram,
+                model.quantization, model.parameters, model.status.value,
+                model.endpoint, model.priority, json.dumps(model.capabilities),
+            ),
+        )
+        await self._conn.commit()
+
+    async def get_model(self, model_id: str) -> ModelInfo | None:
+        cursor = await self._conn.execute(
+            "SELECT * FROM models WHERE id = ?", (model_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_model(row) if row else None
+
+    async def list_models(self) -> list[ModelInfo]:
+        cursor = await self._conn.execute("SELECT * FROM models ORDER BY name")
+        rows = await cursor.fetchall()
+        return [self._row_to_model(row) for row in rows]
+
+    async def delete_model(self, model_id: str):
+        await self._conn.execute(
+            "DELETE FROM models WHERE id = ?", (model_id,)
+        )
+        await self._conn.commit()
+
+    async def update_status(
+        self, model_id: str, status: ModelStatus, endpoint: str = ""
+    ):
+        await self._conn.execute(
+            "UPDATE models SET status = ?, endpoint = ? WHERE id = ?",
+            (status.value, endpoint, model_id),
+        )
+        await self._conn.commit()
+
+    @staticmethod
+    def _row_to_model(row) -> ModelInfo:
+        return ModelInfo(
+            id=row["id"],
+            name=row["name"],
+            type=ModelType(row["type"]),
+            path=row["path"],
+            backend=Backend(row["backend"]),
+            size_disk=row["size_disk"],
+            estimated_vram=row["estimated_vram"],
+            quantization=row["quantization"],
+            parameters=row["parameters"],
+            status=ModelStatus(row["status"]),
+            endpoint=row["endpoint"],
+            priority=row["priority"],
+            capabilities=json.loads(row["capabilities"]),
+        )
+
+    # --- Generation History ---
+
+    async def save_generation(
+        self, text: str, audio_path: str, duration_seconds: float = 0,
+        preset_id: str | None = None, ref_text: str = "",
+        params: dict | None = None, tags: list[str] | None = None,
+    ) -> GenerationRecord:
+        record = GenerationRecord(
+            id=str(uuid.uuid4())[:8],
+            text=text,
+            preset_id=preset_id,
+            ref_text=ref_text,
+            params=params or {},
+            audio_path=audio_path,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            duration_seconds=duration_seconds,
+            tags=tags or [],
+        )
+        await self._conn.execute(
+            """INSERT INTO generation_history
+               (id, text, preset_id, ref_text, params, audio_path, created_at,
+                starred, duration_seconds, tags)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+            (
+                record.id, record.text, record.preset_id, record.ref_text,
+                json.dumps(record.params), record.audio_path, record.created_at,
+                record.duration_seconds, json.dumps(record.tags),
+            ),
+        )
+        await self._conn.commit()
+        return record
+
+    async def list_generations(self, starred_only: bool = False) -> list[GenerationRecord]:
+        q = "SELECT * FROM generation_history ORDER BY created_at DESC"
+        if starred_only:
+            q = "SELECT * FROM generation_history WHERE starred = 1 ORDER BY created_at DESC"
+        cursor = await self._conn.execute(q)
+        rows = await cursor.fetchall()
+        return [self._row_to_generation(r) for r in rows]
+
+    async def get_generation(self, gen_id: str) -> GenerationRecord | None:
+        cursor = await self._conn.execute(
+            "SELECT * FROM generation_history WHERE id = ?", (gen_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_generation(row) if row else None
+
+    async def delete_generation(self, gen_id: str):
+        await self._conn.execute(
+            "DELETE FROM generation_history WHERE id = ?", (gen_id,)
+        )
+        await self._conn.commit()
+
+    async def update_generation(self, gen_id: str, starred: bool | None = None, tags: list[str] | None = None):
+        if starred is not None:
+            await self._conn.execute(
+                "UPDATE generation_history SET starred = ? WHERE id = ?",
+                (int(starred), gen_id),
+            )
+        if tags is not None:
+            await self._conn.execute(
+                "UPDATE generation_history SET tags = ? WHERE id = ?",
+                (json.dumps(tags), gen_id),
+            )
+        await self._conn.commit()
+
+    @staticmethod
+    def _row_to_generation(row) -> GenerationRecord:
+        return GenerationRecord(
+            id=row["id"],
+            text=row["text"],
+            preset_id=row["preset_id"],
+            ref_text=row["ref_text"] or "",
+            params=json.loads(row["params"]) if row["params"] else {},
+            audio_path=row["audio_path"],
+            created_at=row["created_at"],
+            starred=bool(row["starred"]),
+            duration_seconds=row["duration_seconds"] or 0,
+            tags=json.loads(row["tags"]) if row["tags"] else [],
+        )
+
+    # --- Pronunciation Dictionary ---
+
+    async def add_pronunciation(
+        self, word: str, replacement: str, description: str = "",
+    ) -> PronunciationEntry:
+        entry = PronunciationEntry(
+            id=str(uuid.uuid4())[:8],
+            word=word,
+            replacement=replacement,
+            description=description,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        await self._conn.execute(
+            """INSERT INTO pronunciation_dict (id, word, replacement, description, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (entry.id, entry.word, entry.replacement, entry.description, entry.created_at),
+        )
+        await self._conn.commit()
+        return entry
+
+    async def list_pronunciations(self) -> list[PronunciationEntry]:
+        cursor = await self._conn.execute(
+            "SELECT * FROM pronunciation_dict ORDER BY word"
+        )
+        rows = await cursor.fetchall()
+        return [self._row_to_pronunciation(r) for r in rows]
+
+    async def get_pronunciation(self, entry_id: str) -> PronunciationEntry | None:
+        cursor = await self._conn.execute(
+            "SELECT * FROM pronunciation_dict WHERE id = ?", (entry_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_pronunciation(row) if row else None
+
+    async def update_pronunciation(
+        self, entry_id: str, word: str | None = None,
+        replacement: str | None = None, description: str | None = None,
+    ):
+        if word is not None:
+            await self._conn.execute(
+                "UPDATE pronunciation_dict SET word = ? WHERE id = ?", (word, entry_id)
+            )
+        if replacement is not None:
+            await self._conn.execute(
+                "UPDATE pronunciation_dict SET replacement = ? WHERE id = ?",
+                (replacement, entry_id),
+            )
+        if description is not None:
+            await self._conn.execute(
+                "UPDATE pronunciation_dict SET description = ? WHERE id = ?",
+                (description, entry_id),
+            )
+        await self._conn.commit()
+
+    async def delete_pronunciation(self, entry_id: str):
+        await self._conn.execute(
+            "DELETE FROM pronunciation_dict WHERE id = ?", (entry_id,)
+        )
+        await self._conn.commit()
+
+    async def apply_pronunciations(self, text: str) -> str:
+        cursor = await self._conn.execute(
+            "SELECT word, replacement FROM pronunciation_dict"
+        )
+        rows = await cursor.fetchall()
+        for row in rows:
+            pattern = re.compile(
+                r"\b" + re.escape(row["word"]) + r"\b", re.IGNORECASE
+            )
+            text = pattern.sub(row["replacement"], text)
+        return text
+
+    @staticmethod
+    def _row_to_pronunciation(row) -> PronunciationEntry:
+        return PronunciationEntry(
+            id=row["id"],
+            word=row["word"],
+            replacement=row["replacement"],
+            description=row["description"] or "",
+            created_at=row["created_at"],
+        )
+
+    # --- Ambient Tracks ---
+
+    async def add_ambient_track(
+        self, name: str, file_path: str, category: str = "", duration_seconds: float = 0,
+    ) -> dict:
+        track_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        await self._conn.execute(
+            """INSERT INTO ambient_tracks (id, name, category, file_path, duration_seconds, volume, created_at)
+               VALUES (?, ?, ?, ?, ?, 0.3, ?)""",
+            (track_id, name, category, file_path, duration_seconds, now),
+        )
+        await self._conn.commit()
+        return {"id": track_id, "name": name, "category": category, "file_path": file_path, "duration_seconds": duration_seconds, "volume": 0.3}
+
+    async def list_ambient_tracks(self) -> list[dict]:
+        cursor = await self._conn.execute("SELECT * FROM ambient_tracks ORDER BY name")
+        rows = await cursor.fetchall()
+        return [
+            {"id": r["id"], "name": r["name"], "category": r["category"] or "",
+             "file_path": r["file_path"], "duration_seconds": r["duration_seconds"] or 0, "volume": r["volume"] or 0.3}
+            for r in rows
+        ]
+
+    async def delete_ambient_track(self, track_id: str):
+        await self._conn.execute("DELETE FROM ambient_tracks WHERE id = ?", (track_id,))
+        await self._conn.commit()

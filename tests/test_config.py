@@ -1,0 +1,47 @@
+from pathlib import Path
+
+from stack.config import load_config, StackConfig
+
+
+def test_load_defaults_when_no_file(tmp_path):
+    cfg = load_config(tmp_path / "nonexistent.yaml")
+    assert isinstance(cfg, StackConfig)
+    assert cfg.server.port == 8080
+    assert cfg.memory.system_reserved_gb == 8.0
+    assert cfg.model_defaults.priority == 5
+
+
+def test_load_from_yaml(tmp_path):
+    yaml_file = tmp_path / "config.yaml"
+    yaml_file.write_text(
+        """
+server:
+  host: "127.0.0.1"
+  port: 9090
+memory:
+  system_reserved_gb: 12
+  stack_overhead_gb: 3
+registry:
+  watched_paths:
+    - /tmp/models
+models:
+  defaults:
+    backend: llamacpp
+    priority: 3
+  overrides:
+    my-model:
+      backend: vllm
+      priority: 1
+      max_context: 8192
+"""
+    )
+    cfg = load_config(yaml_file)
+    assert cfg.server.host == "127.0.0.1"
+    assert cfg.server.port == 9090
+    assert cfg.memory.system_reserved_gb == 12
+    assert cfg.memory.stack_overhead_gb == 3
+    assert cfg.registry.watched_paths == ["/tmp/models"]
+    assert cfg.model_defaults.backend == "llamacpp"
+    assert cfg.model_defaults.priority == 3
+    assert "my-model" in cfg.model_overrides
+    assert cfg.model_overrides["my-model"].max_context == 8192

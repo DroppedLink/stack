@@ -1,0 +1,181 @@
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
+
+from stack.config import load_config
+from stack.core.arbiter import Arbiter
+from stack.core.registry import Registry
+from stack.core.supervisor import Supervisor
+from stack.database import Database
+from stack.server.api.auth import init_auth
+from stack.server.api.system import router as system_router, init_system, system_status
+from stack.server.api.services import router as services_router, init_services, _register_services
+from stack.server.api.voice import router as voice_router, init_voice, _voices_dir
+from stack.server.api.voice_api import init_voice_api, router as voice_api_router
+from stack.server.ws.handler import ConnectionManager, StateBroadcaster
+
+logger = logging.getLogger("stack")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    config = load_config()
+    db = Database()
+    await db.connect()
+
+    arbiter = Arbiter(config)
+    await arbiter.start()
+
+    supervisor = Supervisor(config)
+    await supervisor.start_monitor()
+
+    registry = Registry(config, db)
+    init_system(arbiter, supervisor, registry, db, config)
+    init_services(supervisor, config, db)
+
+    # Wire db into supervisor for reconciliation and crash recovery
+    supervisor.set_db(db)
+    await supervisor.reconcile()
+
+    init_voice(supervisor, config, db)
+    init_voice_api(supervisor, db, _voices_dir())
+    init_auth(config.api_keys)
+
+    app.state.arbiter = arbiter
+    app.state.supervisor = supervisor
+    app.state.registry = registry
+    app.state.db = db
+    app.state.config = config
+
+    manager = ConnectionManager()
+    broadcaster = StateBroadcaster(manager)
+    app.state.ws_manager = manager
+    app.state.broadcaster = broadcaster
+
+    async def state_provider():
+        status = await system_status()
+        return status.model_dump()
+
+    await broadcaster.start(state_provider)
+
+    logger.info("Running initial model scan...")
+    discovered = await registry.scan_all()
+    logger.info("Discovered %d models", len(discovered))
+
+    logger.info("Registering builtin services...")
+    await _register_services()
+    logger.info("Registered %d services", len(config.builtin_services))
+
+    yield
+
+    await broadcaster.stop()
+    await supervisor.stop_all()
+    await supervisor.stop_monitor()
+    await arbiter.stop()
+    await db.close()
+    logger.info("Stack shut down complete")
+
+
+app = FastAPI(title="Stack", version="0.1.0", lifespan=lifespan)
+app.include_router(system_router, prefix="/api/v1")
+app.include_router(services_router, prefix="/api/v1")
+app.include_router(voice_router, prefix="/api/v1")
+app.include_router(voice_api_router)
+
+# LLM proxy — forwards /api/v1/llm/* to the LLM proxy on port 8000
+_LLM_PROXY_URL = "http://127.0.0.1:8000"
+_llm_client: httpx.AsyncClient | None = None
+
+
+@app.api_route("/api/v1/llm/{path:path}", methods=["GET", "POST", "OPTIONS"])
+async def llm_proxy(request: Request, path: str):
+    global _llm_client
+    if _llm_client is None:
+        _llm_client = httpx.AsyncClient(
+            base_url=_LLM_PROXY_URL,
+            timeout=httpx.Timeout(300.0, connect=30.0),
+        )
+    target_url = f"/{path}"
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host",)}
+    body = await request.body()
+    try:
+        import json
+        is_stream = body and json.loads(body).get("stream", False)
+    except (json.JSONDecodeError, ValueError):
+        is_stream = False
+
+    try:
+        if is_stream:
+            req = _llm_client.build_request(
+                method=request.method, url=target_url, headers=headers, content=body,
+            )
+            resp = await _llm_client.send(req, stream=True)
+
+            async def generate():
+                try:
+                    async for chunk in resp.aiter_bytes():
+                        yield chunk
+                finally:
+                    await resp.aclose()
+
+            return StreamingResponse(
+                generate(),
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "text/event-stream"),
+            )
+        else:
+            resp = await _llm_client.request(
+                method=request.method, url=target_url, headers=headers, content=body,
+            )
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                headers={k: v for k, v in resp.headers.items() if k.lower() not in ("transfer-encoding",)},
+            )
+    except httpx.ConnectError:
+        return Response(content="LLM proxy unavailable", status_code=502)
+    except httpx.TimeoutException:
+        return Response(content="LLM proxy timeout", status_code=504)
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    manager = ws.app.state.ws_manager
+    await manager.connect(ws)
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        manager.disconnect(ws)
+
+
+# Serve built frontend if it exists
+_web_dir = Path(__file__).resolve().parent / "web_static"
+if _web_dir.is_dir():
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=str(_web_dir), html=True), name="web")
+else:
+    @app.get("/")
+    async def root():
+        return RedirectResponse(url="/api/v1/system/status")
+
+
+def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    config = load_config()
+    uvicorn.run(
+        "stack.main:app",
+        host=config.server.host,
+        port=config.server.port,
+        reload=False,
+    )
+
+
+if __name__ == "__main__":
+    main()

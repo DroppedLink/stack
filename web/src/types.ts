@@ -1,0 +1,133 @@
+export type ModelType = 'llm' | 'image_gen' | 'voice' | 'multimodal';
+export type Backend = 'vllm' | 'llamacpp' | 'comfyui' | 'diffusers' | 'whisper' | 'custom';
+export type ModelStatus = 'available' | 'loading' | 'running' | 'error';
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  type: ModelType;
+  path: string;
+  backend: Backend;
+  size_disk: number;
+  estimated_vram: number;
+  quantization: string;
+  parameters: string;
+  status: ModelStatus;
+  endpoint: string;
+  priority: number;
+  capabilities: string[];
+}
+
+export interface MemoryState {
+  total_gb: number;
+  available_gb: number;
+  used_by_models_gb: number;
+  system_reserved_gb: number;
+  usable_pool_gb: number;
+}
+
+export interface RunningModel {
+  id: string;
+  type: string;
+  memory_used_gb: number;
+  endpoint: string;
+  uptime_seconds: number;
+  requests_served: number;
+}
+
+export interface HardwareInfo {
+  gpu: string;
+  compute_capability: string;
+  cuda_version: string;
+  cpu_cores: number;
+  architecture: string;
+}
+
+export interface Capabilities {
+  chat_completion: boolean;
+  image_generation: boolean;
+  speech_to_text: boolean;
+  text_to_speech: boolean;
+  voice_cloning: boolean;
+  vision: boolean;
+}
+
+export interface SystemStatus {
+  memory: MemoryState;
+  running_models: RunningModel[];
+  capabilities: Capabilities;
+  hardware: HardwareInfo;
+}
+
+export interface EvaluateResponse {
+  feasible: boolean;
+  required_memory_gb: number;
+  available_memory_gb: number;
+  conflicts: { model_id: string; memory_reclaim_gb: number; priority: number }[];
+  alternatives: { model_id: string; required_memory_gb: number; feasible: boolean; note: string }[];
+}
+
+export interface PlanResponse {
+  plan_id: string;
+  actions: { action: string; model_id: string }[];
+  feasible: boolean;
+  required_memory_gb: number;
+  available_memory_gb: number;
+}
+
+export interface VoicePreset {
+  id: string;
+  name: string;
+  description: string;
+  gender: string;
+  accent: string;
+  ref_text: string;
+  file: string;
+}
+
+export interface GenerationRecord {
+  id: string;
+  text: string;
+  preset_id: string | null;
+  ref_text: string;
+  params: Record<string, any>;
+  audio_path: string | null;
+  created_at: string;
+  starred: boolean;
+  duration_seconds: number;
+  tags: string[];
+}
+
+export interface PronunciationEntry {
+  id: string;
+  word: string;
+  replacement: string;
+  description: string;
+  created_at: string;
+}
+
+export interface VllmStats {
+  requests_running: number;
+  requests_waiting: number;
+  requests_preempted: number;
+  requests_completed_total: number;
+  prompt_tokens_total: number;
+  generation_tokens_total: number;
+  kv_cache_usage_percent: number;
+  gpu_memory_bytes: number;
+  avg_ttft_seconds: number;
+  avg_e2e_seconds: number;
+  fetched_at: number;
+}
+
+export interface RequestLogEntry {
+  timestamp: number;
+  mode: string;
+  prompt_preview: string;
+  response_preview: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  latency_ms: number;
+  status: string;
+  error_message: string;
+}

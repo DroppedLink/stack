@@ -1,0 +1,82 @@
+server:
+  host: "0.0.0.0"
+  port: 8080
+
+memory:
+  system_reserved_gb: 8
+  stack_overhead_gb: 2
+  scan_interval_s: 2
+
+registry:
+  watched_paths:
+    - /home/swhite/models/llm
+    - /home/swhite/models/image
+    - /home/swhite/models/voice
+    - /home/swhite/models/multimodal
+  scan_interval_s: 60
+
+models:
+  defaults:
+    backend: vllm
+    priority: 5
+  overrides:
+    qwen3-32b-q4:
+      backend: vllm
+      priority: 3
+      max_context: 4096
+    flux-dev-fp8:
+      backend: diffusers
+      priority: 7
+
+services:
+  - id: whisper-stt
+    name: "Whisper STT (large-v3)"
+    type: stt
+    backend: whisper
+    runner: stack.runners.whisper_server
+    model_name: large-v3
+    estimated_vram_gb: 3
+    priority: 3
+    capabilities: [speech_to_text]
+    note: "Runs on CPU with int8 quantization. Fast enough for real-time."
+
+  - id: f5-tts
+    name: "F5-TTS (Voice Cloning)"
+    type: tts
+    backend: custom
+    runner: stack.runners.f5tts_server
+    model_name: F5-TTS
+    estimated_vram_gb: 6
+    priority: 3
+    capabilities: [text_to_speech, voice_cloning]
+
+  - id: ace-step
+    name: "ACE-Step 1.5 (Music Generation)"
+    type: music
+    backend: acestep
+    runner: stack.runners.acestep_server
+    model_name: acestep-v15-turbo
+    estimated_vram_gb: 13
+    priority: 5
+    capabilities: [text_to_music, cover_generation, repaint, vocal2bgm, track_separation, lora_training]
+    env:
+      ACESTEP_PATH: "/home/swhite/apps/ACE-Step-1.5"
+      ACESTEP_LM_BACKEND: "pt"
+    note: "Uses PyTorch LM backend to avoid dual-vLLM memory conflicts. ~13GB VRAM with LM."
+
+  - id: qwen-122b
+    name: "Qwen 3.5 122B (INT4)"
+    type: llm
+    backend: vllm
+    runner: stack.runners.vllm_server
+    model_name: Intel/Qwen3.5-122B-A10B-int4-AutoRound
+    estimated_vram_gb: 75
+    priority: 1
+    capabilities: [chat, completion, tool_use, reasoning]
+    env:
+      VLLM_PORT: "8888"
+      VLLM_GPU_MEMORY_UTILIZATION: "0.62"
+    note: "INT4 quantized. Custom proxy on port 8000 for thinking/fast modes."
+
+api_keys:
+  - "stack-dev-key-change-me"

@@ -1,0 +1,150 @@
+import { useState, useEffect, useCallback } from 'react';
+import { ModelInfo } from './types';
+import { api } from './api';
+import { useWebSocket } from './hooks';
+import { Overview } from './views/Overview';
+import { ModelCatalog } from './views/ModelCatalog';
+import { ModelDetail } from './views/ModelDetail';
+import { ResourcePlanner } from './views/ResourcePlanner';
+import { SystemMonitor } from './views/SystemMonitor';
+import { VoiceStudio } from './views/VoiceStudio';
+import { MusicStudio } from './views/MusicStudio';
+import { HelpHub } from './views/HelpHub';
+import { ChatView } from './views/ChatView';
+
+type View = 'overview' | 'catalog' | 'voice' | 'music' | 'chat' | 'planner' | 'monitor' | 'help';
+
+const navItems: { key: View; label: string }[] = [
+  { key: 'overview', label: 'Overview' },
+  { key: 'catalog', label: 'Models' },
+  { key: 'voice', label: 'Voice' },
+  { key: 'music', label: 'Music' },
+  { key: 'chat', label: 'Chat' },
+  { key: 'planner', label: 'Planner' },
+  { key: 'monitor', label: 'Monitor' },
+  { key: 'help', label: 'Help' },
+];
+
+export default function App() {
+  const [view, setView] = useState<View>('overview');
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [selectedModel, setSelectedModel] = useState<ModelInfo | null>(null);
+  const { status } = useWebSocket('/ws');
+
+  const refreshModels = useCallback(async () => {
+    try {
+      const list = await api.listModels();
+      setModels(list);
+    } catch { /* ignore */ }
+  }, []);
+
+  useEffect(() => {
+    refreshModels();
+    const interval = setInterval(refreshModels, 5000);
+    return () => clearInterval(interval);
+  }, [refreshModels]);
+
+  async function handleStart(id: string) {
+    try {
+      await api.startModel(id);
+    } catch (e: any) {
+      alert(e?.detail?.message || 'Failed to start model');
+    }
+    refreshModels();
+  }
+
+  async function handleStop(id: string) {
+    try {
+      await api.stopModel(id);
+    } catch { /* ignore */ }
+    refreshModels();
+  }
+
+  function handleSelectModel(model: ModelInfo) {
+    setSelectedModel(model);
+  }
+
+  const runningCount = models.filter((m) => m.status === 'running').length;
+
+  return (
+    <div className="flex h-screen flex-col">
+      {/* Header */}
+      <header className="flex items-center justify-between border-b border-gray-800 bg-gray-900 px-6 py-3">
+        <div className="flex items-center gap-6">
+          <h1 className="text-lg font-bold tracking-tight">
+            Stack
+            <span className="ml-2 text-xs font-normal text-gray-500">Model Control Plane</span>
+          </h1>
+          <nav className="flex gap-1">
+            {navItems.map((item) => (
+              <button
+                key={item.key}
+                onClick={() => { setView(item.key); setSelectedModel(null); }}
+                className={`rounded px-3 py-1.5 text-sm transition-colors ${
+                  view === item.key
+                    ? 'bg-gray-700 text-white'
+                    : 'text-gray-400 hover:text-gray-200'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+        </div>
+        <div className="flex items-center gap-4 text-xs text-gray-500">
+          {status && (
+            <span>
+              {status.memory.available_gb.toFixed(0)} GB free
+            </span>
+          )}
+          <span>
+            <span className={runningCount > 0 ? 'text-emerald-400' : 'text-gray-600'}>
+              {runningCount} running
+            </span>
+          </span>
+          <div className={`h-2 w-2 rounded-full ${status ? 'bg-emerald-400' : 'bg-gray-600 animate-pulse'}`} title={status ? 'Connected' : 'Connecting...'} />
+        </div>
+      </header>
+
+      {/* Content */}
+      <main className="flex-1 overflow-auto p-6">
+        {selectedModel ? (
+          <ModelDetail
+            model={selectedModel}
+            onBack={() => setSelectedModel(null)}
+            onRefresh={refreshModels}
+          />
+        ) : view === 'overview' ? (
+          <Overview
+            status={status}
+            models={models}
+            onStart={handleStart}
+            onStop={handleStop}
+          />
+        ) : view === 'catalog' ? (
+          <ModelCatalog models={models} onSelect={handleSelectModel} />
+        ) : view === 'voice' ? (
+          <VoiceStudio
+            sttRunning={models.some((m) => m.id === 'whisper-stt' && m.status === 'running')}
+            ttsRunning={models.some((m) => m.id === 'f5-tts' && m.status === 'running')}
+          />
+        ) : view === 'music' ? (
+          <MusicStudio
+            aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
+          />
+        ) : view === 'chat' ? (
+          <ChatView
+            llmRunning={models.some((m) => m.id === 'qwen-122b' && m.status === 'running')}
+            onStart={handleStart}
+          />
+        ) : view === 'planner' ? (
+          <ResourcePlanner models={models} onRefresh={refreshModels} />
+        ) : view === 'help' ? (
+          <HelpHub />
+        ) : (
+          <SystemMonitor status={status} />
+        )}
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,878 @@
+import asyncio
+import json
+import struct
+import uuid
+from pathlib import Path
+
+import httpx
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response, StreamingResponse
+
+from stack.config import StackConfig
+from stack.core.audio_utils import (
+    load_audio as _load_audio,
+    concat_audio as _concat_audio,
+    generate_silence as _generate_silence,
+    save_wav as _save_wav,
+)
+from stack.core.batch import create_job, get_job, run_job, job_to_zip
+from stack.core.dialogue import parse_dialogue as _parse_dialogue, detect_speakers as _detect_speakers
+from stack.core.markup import parse_markup
+from stack.core.supervisor import Supervisor
+from stack.database import Database
+from stack.server.api.models import BatchRequest, MarkupSynthesizeRequest, DialogueRequest
+from stack.server.api.services import _get_service_endpoint
+
+router = APIRouter()
+
+_supervisor: Supervisor | None = None
+_config: StackConfig | None = None
+_db: Database | None = None
+
+
+def init_voice(supervisor: Supervisor, config: StackConfig, db: Database):
+    global _supervisor, _config, _db
+    _supervisor = supervisor
+    _config = config
+    _db = db
+
+
+def _voices_dir() -> Path:
+    return Path(__file__).resolve().parent.parent.parent.parent / "voices"
+
+
+def _load_manifest() -> dict:
+    manifest_path = _voices_dir() / "manifest.json"
+    if manifest_path.exists():
+        return json.loads(manifest_path.read_text())
+    return {"presets": []}
+
+
+def _save_manifest(manifest: dict):
+    manifest_path = _voices_dir() / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+
+
+def _ambient_dir() -> Path:
+    return Path(__file__).resolve().parent.parent.parent.parent / "assets" / "ambient"
+
+
+# --- STT ---
+
+
+@router.post("/voice/transcribe")
+async def transcribe_audio(
+    file: UploadFile = File(...),
+    language: str | None = Form(default=None),
+):
+    endpoint = _get_service_endpoint("whisper-stt")
+    if not endpoint:
+        raise HTTPException(409, "Whisper STT service is not running. Start it first.")
+
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(
+            f"{endpoint}/v1/audio/transcriptions",
+            files={"file": (file.filename, await file.read(), file.content_type)},
+            data={"language": language} if language else {},
+        )
+        return resp.json()
+
+
+# --- TTS ---
+
+
+@router.post("/voice/synthesize")
+async def synthesize_speech(
+    text: str = Form(...),
+    ref_text: str = Form(default=""),
+    speed: float = Form(default=1.0),
+    cfg_strength: float = Form(default=1.0),
+    nfe_step: int = Form(default=32),
+    sway_sampling_coef: float = Form(default=-1.0),
+    remove_silence: bool = Form(default=False),
+    seed: str = Form(default=""),
+    cross_fade_duration: float = Form(default=0.15),
+    ref_audio: UploadFile | None = File(default=None),
+    preset_id: str = Form(default=""),
+):
+    endpoint = _get_service_endpoint("f5-tts")
+    if not endpoint:
+        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+
+    text = await _db.apply_pronunciations(text)
+
+    if preset_id and not ref_audio:
+        manifest = _load_manifest()
+        preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
+        if preset:
+            if not ref_text:
+                ref_text = preset.get("ref_text", "")
+            audio_path = _voices_dir() / preset["file"]
+            if audio_path.exists():
+                ref_audio_file = open(audio_path, "rb")
+                ref_audio = UploadFile(file=ref_audio_file, filename=preset["file"])
+
+    async with httpx.AsyncClient(timeout=120) as client:
+        files = {}
+        if ref_audio:
+            files["ref_audio"] = (ref_audio.filename, await ref_audio.read(), ref_audio.content_type)
+        data = {
+            "text": text, "ref_text": ref_text, "speed": str(speed),
+            "cfg_strength": str(cfg_strength), "nfe_step": str(nfe_step),
+            "sway_sampling_coef": str(sway_sampling_coef),
+            "remove_silence": str(remove_silence).lower(),
+            "seed": seed,
+            "cross_fade_duration": str(cross_fade_duration),
+        }
+        resp = await client.post(
+            f"{endpoint}/v1/audio/speech/upload",
+            data=data,
+            files=files if files else None,
+        )
+
+    content_type = resp.headers.get("content-type", "audio/wav")
+    audio_bytes = resp.content
+    gen_id = str(uuid.uuid4())[:8]
+    gens_dir = Path(__file__).resolve().parent.parent.parent.parent / "generations"
+    gens_dir.mkdir(exist_ok=True)
+    audio_filename = f"{gen_id}.wav"
+    (gens_dir / audio_filename).write_bytes(audio_bytes)
+
+    duration = 0.0
+    if len(audio_bytes) > 44:
+        data_size = struct.unpack_from("<I", audio_bytes, 40)[0]
+        sample_rate = struct.unpack_from("<I", audio_bytes, 24)[0]
+        channels = struct.unpack_from("<H", audio_bytes, 22)[0]
+        bits = struct.unpack_from("<H", audio_bytes, 34)[0]
+        if sample_rate and channels and bits:
+            duration = data_size / (sample_rate * channels * (bits // 8))
+
+    await _db.save_generation(
+        text=text,
+        audio_path=str(gens_dir / audio_filename),
+        duration_seconds=round(duration, 2),
+        preset_id=preset_id or None,
+        ref_text=ref_text,
+        params={
+            "speed": speed, "cfg_strength": cfg_strength, "nfe_step": nfe_step,
+            "sway_sampling_coef": sway_sampling_coef, "seed": seed,
+            "remove_silence": remove_silence,
+        },
+    )
+
+    return Response(content=audio_bytes, media_type=content_type, headers={"X-Generation-Id": gen_id})
+
+
+# --- Voice Presets ---
+
+
+@router.get("/voice/presets")
+async def list_voice_presets(q: str = "", emotion: str = "", tag: str = ""):
+    manifest = _load_manifest()
+    presets = manifest["presets"]
+    if q:
+        ql = q.lower()
+        presets = [p for p in presets if ql in p.get("name", "").lower() or ql in p.get("description", "").lower()]
+    if emotion:
+        presets = [p for p in presets if emotion.lower() in [e.lower() for e in p.get("emotions", [])]]
+    if tag:
+        presets = [p for p in presets if tag.lower() in [t.lower() for t in p.get("tags", [])]]
+    return presets
+
+
+@router.get("/voice/presets/{preset_id}/audio")
+async def get_preset_audio(preset_id: str):
+    manifest = _load_manifest()
+    preset = next((p for p in manifest["presets"] if p["id"] == preset_id), None)
+    if not preset:
+        raise HTTPException(404, f"Preset '{preset_id}' not found")
+    path = _voices_dir() / preset["file"]
+    if not path.exists():
+        raise HTTPException(404, f"Preset audio file not found")
+    return FileResponse(path, media_type="audio/wav", filename=preset["file"])
+
+
+@router.post("/voice/presets")
+async def create_voice_preset(
+    name: str = Form(...),
+    description: str = Form(default=""),
+    gender: str = Form(default="unknown"),
+    accent: str = Form(default=""),
+    ref_text: str = Form(default=""),
+    audio: UploadFile = File(...),
+):
+    voices_dir = _voices_dir()
+    voices_dir.mkdir(exist_ok=True)
+
+    preset_id = name.lower().replace(" ", "_").replace("-", "_")
+    manifest = _load_manifest()
+    existing_ids = {p["id"] for p in manifest["presets"]}
+    base_id = preset_id
+    counter = 1
+    while preset_id in existing_ids:
+        preset_id = f"{base_id}_{counter}"
+        counter += 1
+
+    filename = f"preset_{preset_id}.wav"
+    content = await audio.read()
+    (voices_dir / filename).write_bytes(content)
+
+    preset = {
+        "id": preset_id,
+        "name": name,
+        "description": description,
+        "gender": gender,
+        "accent": accent,
+        "ref_text": ref_text,
+        "file": filename,
+    }
+    manifest["presets"].append(preset)
+    _save_manifest(manifest)
+
+    return {"status": "created", "preset": preset}
+
+
+@router.delete("/voice/presets/{preset_id}")
+async def delete_voice_preset(preset_id: str):
+    manifest = _load_manifest()
+    preset = next((p for p in manifest["presets"] if p["id"] == preset_id), None)
+    if not preset:
+        raise HTTPException(404, f"Preset '{preset_id}' not found")
+
+    path = _voices_dir() / preset["file"]
+    if path.exists():
+        path.unlink()
+
+    manifest["presets"] = [p for p in manifest["presets"] if p["id"] != preset_id]
+    _save_manifest(manifest)
+    return {"status": "deleted", "preset_id": preset_id}
+
+
+@router.patch("/voice/presets/{preset_id}")
+async def update_voice_preset(
+    preset_id: str,
+    name: str | None = Form(default=None),
+    description: str | None = Form(default=None),
+    gender: str | None = Form(default=None),
+    accent: str | None = Form(default=None),
+    ref_text: str | None = Form(default=None),
+    audio: UploadFile | None = File(default=None),
+):
+    manifest = _load_manifest()
+    preset = next((p for p in manifest["presets"] if p["id"] == preset_id), None)
+    if not preset:
+        raise HTTPException(404, f"Preset '{preset_id}' not found")
+
+    if name is not None:
+        preset["name"] = name
+    if description is not None:
+        preset["description"] = description
+    if gender is not None:
+        preset["gender"] = gender
+    if accent is not None:
+        preset["accent"] = accent
+    if ref_text is not None:
+        preset["ref_text"] = ref_text
+
+    if audio:
+        voices_dir = _voices_dir()
+        content = await audio.read()
+        (voices_dir / preset["file"]).write_bytes(content)
+
+    _save_manifest(manifest)
+    return {"status": "updated", "preset": preset}
+
+
+# --- Generation History ---
+
+
+@router.get("/voice/history")
+async def list_history(starred: bool = False):
+    return await _db.list_generations(starred_only=starred)
+
+
+@router.get("/voice/history/{gen_id}/audio")
+async def get_history_audio(gen_id: str):
+    record = await _db.get_generation(gen_id)
+    if not record:
+        raise HTTPException(404, f"Generation '{gen_id}' not found")
+    if not record.audio_path or not Path(record.audio_path).exists():
+        raise HTTPException(404, "Audio file not found")
+    return FileResponse(record.audio_path, media_type="audio/wav", filename=f"{gen_id}.wav")
+
+
+@router.patch("/voice/history/{gen_id}")
+async def update_history(gen_id: str, starred: bool | None = None, tags: str | None = None):
+    record = await _db.get_generation(gen_id)
+    if not record:
+        raise HTTPException(404, f"Generation '{gen_id}' not found")
+    await _db.update_generation(
+        gen_id,
+        starred=starred,
+        tags=json.loads(tags) if tags else None,
+    )
+    return {"status": "updated", "gen_id": gen_id}
+
+
+@router.delete("/voice/history/{gen_id}")
+async def delete_history(gen_id: str):
+    record = await _db.get_generation(gen_id)
+    if not record:
+        raise HTTPException(404, f"Generation '{gen_id}' not found")
+    if record.audio_path and Path(record.audio_path).exists():
+        Path(record.audio_path).unlink()
+    await _db.delete_generation(gen_id)
+    return {"status": "deleted", "gen_id": gen_id}
+
+
+@router.post("/voice/history/{gen_id}/regenerate")
+async def regenerate_from_history(gen_id: str):
+    record = await _db.get_generation(gen_id)
+    if not record:
+        raise HTTPException(404, f"Generation '{gen_id}' not found")
+
+    endpoint = _get_service_endpoint("f5-tts")
+    if not endpoint:
+        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+
+    text = await _db.apply_pronunciations(record.text)
+    params = record.params
+
+    async with httpx.AsyncClient(timeout=120) as client:
+        data = {
+            "text": text, "ref_text": record.ref_text,
+            "speed": str(params.get("speed", 1.0)),
+            "cfg_strength": str(params.get("cfg_strength", 2.0)),
+            "nfe_step": str(params.get("nfe_step", 32)),
+            "sway_sampling_coef": str(params.get("sway_sampling_coef", -1.0)),
+            "remove_silence": str(params.get("remove_silence", False)).lower(),
+            "seed": str(params.get("seed", "")),
+        }
+        resp = await client.post(
+            f"{endpoint}/v1/audio/speech/upload",
+            data=data,
+        )
+
+    content_type = resp.headers.get("content-type", "audio/wav")
+    audio_bytes = resp.content
+    new_id = str(uuid.uuid4())[:8]
+    gens_dir = Path(__file__).resolve().parent.parent.parent.parent / "generations"
+    gens_dir.mkdir(exist_ok=True)
+    (gens_dir / f"{new_id}.wav").write_bytes(audio_bytes)
+
+    new_record = await _db.save_generation(
+        text=text,
+        audio_path=str(gens_dir / f"{new_id}.wav"),
+        preset_id=record.preset_id,
+        ref_text=record.ref_text,
+        params=params,
+        tags=record.tags,
+    )
+    return {"status": "regenerated", "generation": new_record.model_dump()}
+
+
+# --- Pronunciation Dictionary ---
+
+
+@router.get("/voice/pronunciations")
+async def list_pronunciations():
+    return await _db.list_pronunciations()
+
+
+@router.post("/voice/pronunciations")
+async def add_pronunciation(
+    word: str = Form(...),
+    replacement: str = Form(...),
+    description: str = Form(default=""),
+):
+    try:
+        entry = await _db.add_pronunciation(word, replacement, description)
+    except Exception:
+        raise HTTPException(409, f"Word '{word}' already exists in the dictionary")
+    return {"status": "created", "entry": entry.model_dump()}
+
+
+@router.patch("/voice/pronunciations/{entry_id}")
+async def update_pronunciation(
+    entry_id: str,
+    word: str | None = Form(default=None),
+    replacement: str | None = Form(default=None),
+    description: str | None = Form(default=None),
+):
+    entry = await _db.get_pronunciation(entry_id)
+    if not entry:
+        raise HTTPException(404, f"Entry '{entry_id}' not found")
+    try:
+        await _db.update_pronunciation(entry_id, word=word, replacement=replacement, description=description)
+    except Exception:
+        raise HTTPException(409, f"Word '{word}' already exists in the dictionary")
+    updated = await _db.get_pronunciation(entry_id)
+    return {"status": "updated", "entry": updated.model_dump()}
+
+
+@router.delete("/voice/pronunciations/{entry_id}")
+async def delete_pronunciation(entry_id: str):
+    entry = await _db.get_pronunciation(entry_id)
+    if not entry:
+        raise HTTPException(404, f"Entry '{entry_id}' not found")
+    await _db.delete_pronunciation(entry_id)
+    return {"status": "deleted", "entry_id": entry_id}
+
+
+# --- Batch Generation ---
+
+
+@router.post("/voice/batch")
+async def start_batch(req: BatchRequest):
+    endpoint = _get_service_endpoint("f5-tts")
+    if not endpoint:
+        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+
+    if not req.texts:
+        raise HTTPException(400, "No texts provided")
+
+    job_id = str(uuid.uuid4())[:8]
+    params = {
+        "speed": req.speed, "cfg_strength": req.cfg_strength, "nfe_step": req.nfe_step,
+        "sway_sampling_coef": req.sway_sampling_coef, "seed": req.seed,
+        "remove_silence": req.remove_silence, "cross_fade_duration": req.cross_fade_duration,
+    }
+    create_job(job_id, req.texts, req.preset_id, params)
+
+    asyncio.create_task(run_job(job_id, endpoint, _voices_dir()))
+
+    return {"job_id": job_id, "total": len(req.texts)}
+
+
+@router.get("/voice/batch/{job_id}")
+async def get_batch_status(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(404, f"Batch job '{job_id}' not found")
+    return {
+        "id": job["id"],
+        "status": job["status"],
+        "total": job["total"],
+        "completed": job["completed"],
+        "error": job["error"],
+    }
+
+
+@router.get("/voice/batch/{job_id}/download")
+async def download_batch(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(404, f"Batch job '{job_id}' not found")
+    if job["status"] != "completed":
+        raise HTTPException(409, "Job not completed yet")
+
+    zip_bytes = job_to_zip(job_id)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename=batch_{job_id}.zip"},
+    )
+
+
+# --- Markup Synthesis ---
+
+
+@router.post("/voice/synthesize/markup")
+async def synthesize_markup(req: MarkupSynthesizeRequest):
+    endpoint = _get_service_endpoint("f5-tts")
+    if not endpoint:
+        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+
+    text = await _db.apply_pronunciations(req.text)
+    segments = parse_markup(text)
+
+    ref_text = req.ref_text
+    ref_audio_bytes = None
+    ref_audio_filename = "ref.wav"
+
+    if req.preset_id:
+        manifest = _load_manifest()
+        preset = next((p for p in manifest.get("presets", []) if p["id"] == req.preset_id), None)
+        if preset:
+            ref_text = ref_text or preset.get("ref_text", "")
+            audio_path = _voices_dir() / preset["file"]
+            if audio_path.exists():
+                ref_audio_bytes = audio_path.read_bytes()
+                ref_audio_filename = preset["file"]
+
+    audio_segments = []
+
+    async with httpx.AsyncClient(timeout=120) as client:
+        for seg in segments:
+            if seg.silence_seconds > 0:
+                silence = _generate_silence(seg.silence_seconds, 24000)
+                audio_segments.append((silence, 24000))
+                continue
+
+            if not seg.text:
+                continue
+
+            data = {
+                "text": seg.text,
+                "ref_text": ref_text,
+                "speed": str(seg.speed),
+                "cfg_strength": str(seg.cfg_strength),
+                "nfe_step": str(req.nfe_step),
+                "sway_sampling_coef": str(req.sway_sampling_coef),
+                "remove_silence": str(req.remove_silence).lower(),
+                "seed": req.seed,
+                "cross_fade_duration": str(req.cross_fade_duration),
+            }
+            files = {}
+            if ref_audio_bytes:
+                files["ref_audio"] = (ref_audio_filename, ref_audio_bytes, "audio/wav")
+
+            resp = await client.post(
+                f"{endpoint}/v1/audio/speech/upload",
+                data=data,
+                files=files if files else None,
+            )
+            if resp.status_code != 200:
+                raise HTTPException(500, f"TTS error on segment '{seg.text[:50]}': {resp.text[:200]}")
+
+            audio, sr = _load_audio(resp.content)
+            audio_segments.append((audio, sr))
+
+    if not audio_segments:
+        raise HTTPException(400, "No audio segments generated")
+
+    combined, sr = _concat_audio(audio_segments, crossfade_samples=480)
+    wav_bytes = _save_wav(combined, sr)
+
+    return Response(content=wav_bytes, media_type="audio/wav")
+
+
+# --- Dialogue ---
+
+
+@router.post("/voice/dialogue/preview")
+async def preview_dialogue(req: DialogueRequest):
+    lines = _parse_dialogue(req.script)
+    if not lines:
+        raise HTTPException(400, "No dialogue lines found. Use format: [Speaker]: text")
+    speakers = _detect_speakers(lines)
+    return {
+        "speakers": speakers,
+        "line_count": len(lines),
+        "lines": [{"speaker": l.speaker, "text": l.text} for l in lines],
+    }
+
+
+@router.post("/voice/dialogue")
+async def synthesize_dialogue(req: DialogueRequest):
+    endpoint = _get_service_endpoint("f5-tts")
+    if not endpoint:
+        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+
+    lines = _parse_dialogue(req.script)
+    if not lines:
+        raise HTTPException(400, "No dialogue lines found. Use format: [Speaker]: text")
+
+    manifest = _load_manifest()
+    preset_cache: dict[str, tuple[bytes, str, str]] = {}
+
+    for preset_id in set(req.speaker_presets.values()):
+        if preset_id in preset_cache:
+            continue
+        preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
+        if preset:
+            audio_path = _voices_dir() / preset["file"]
+            if audio_path.exists():
+                preset_cache[preset_id] = (
+                    audio_path.read_bytes(),
+                    preset["file"],
+                    preset.get("ref_text", ""),
+                )
+
+    audio_segments = []
+
+    async with httpx.AsyncClient(timeout=120) as client:
+        for line in lines:
+            text = await _db.apply_pronunciations(line.text)
+            preset_id = req.speaker_presets.get(line.speaker, "")
+            ref_text = ""
+            ref_audio_bytes = None
+            ref_audio_filename = "ref.wav"
+
+            if preset_id and preset_id in preset_cache:
+                ref_audio_bytes, ref_audio_filename, ref_text = preset_cache[preset_id]
+
+            data = {
+                "text": text,
+                "ref_text": ref_text,
+                "speed": "1.0",
+                "cfg_strength": "2.0",
+                "nfe_step": str(req.nfe_step),
+                "sway_sampling_coef": str(req.sway_sampling_coef),
+                "remove_silence": str(req.remove_silence).lower(),
+                "seed": req.seed,
+                "cross_fade_duration": str(req.cross_fade_duration),
+            }
+            files = {}
+            if ref_audio_bytes:
+                files["ref_audio"] = (ref_audio_filename, ref_audio_bytes, "audio/wav")
+
+            resp = await client.post(
+                f"{endpoint}/v1/audio/speech/upload",
+                data=data,
+                files=files if files else None,
+            )
+            if resp.status_code != 200:
+                raise HTTPException(500, f"TTS error for '{line.speaker}': {resp.text[:200]}")
+
+            audio, sr = _load_audio(resp.content)
+            audio_segments.append((audio, sr))
+            audio_segments.append((_generate_silence(0.4, sr), sr))
+
+    if not audio_segments:
+        raise HTTPException(400, "No audio generated")
+
+    combined, sr = _concat_audio(audio_segments, crossfade_samples=480)
+    wav_bytes = _save_wav(combined, sr)
+
+    return Response(content=wav_bytes, media_type="audio/wav")
+
+
+# --- A/B Compare ---
+
+
+@router.post("/voice/compare/{preset_id}")
+async def compare_generate(preset_id: str, text: str = Form(...), speed: float = Form(default=1.0), cfg_strength: float = Form(default=1.0), nfe_step: int = Form(default=32)):
+    endpoint = _get_service_endpoint("f5-tts")
+    if not endpoint:
+        raise HTTPException(409, "F5-TTS service is not running.")
+
+    manifest = _load_manifest()
+    preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
+    if not preset:
+        raise HTTPException(404, f"Preset '{preset_id}' not found")
+
+    audio_path = _voices_dir() / preset["file"]
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(
+            f"{endpoint}/v1/audio/speech/upload",
+            data={"text": text, "ref_text": preset.get("ref_text", ""),
+                  "speed": str(speed), "cfg_strength": str(cfg_strength), "nfe_step": str(nfe_step)},
+            files={"ref_audio": (preset["file"], audio_path.read_bytes(), "audio/wav")},
+        )
+    return Response(content=resp.content, media_type=resp.headers.get("content-type", "audio/wav"))
+
+
+# --- Ambient Tracks ---
+
+
+@router.get("/voice/ambient")
+async def list_ambient_tracks():
+    return await _db.list_ambient_tracks()
+
+
+@router.post("/voice/ambient")
+async def upload_ambient_track(
+    name: str = Form(...),
+    category: str = Form(default=""),
+    audio: UploadFile = File(...),
+):
+    ambient_dir = _ambient_dir()
+    ambient_dir.mkdir(parents=True, exist_ok=True)
+    track_id = str(uuid.uuid4())[:8]
+    suffix = Path(audio.filename or ".wav").suffix
+    filename = f"{track_id}{suffix}"
+    content = await audio.read()
+    (ambient_dir / filename).write_bytes(content)
+
+    duration = 0.0
+    try:
+        audio_data, sr = _load_audio(content)
+        duration = round(len(audio_data) / sr, 2)
+    except Exception:
+        pass
+
+    track = await _db.add_ambient_track(
+        name=name,
+        file_path=str(ambient_dir / filename),
+        category=category,
+        duration_seconds=duration,
+    )
+    return {"status": "created", "track": track}
+
+
+@router.delete("/voice/ambient/{track_id}")
+async def delete_ambient_track(track_id: str):
+    tracks = await _db.list_ambient_tracks()
+    track = next((t for t in tracks if t["id"] == track_id), None)
+    if not track:
+        raise HTTPException(404, f"Track '{track_id}' not found")
+    p = Path(track["file_path"])
+    if p.exists():
+        p.unlink()
+    await _db.delete_ambient_track(track_id)
+    return {"status": "deleted", "track_id": track_id}
+
+
+@router.post("/voice/mix")
+async def mix_voice_with_ambient(
+    voice_audio: UploadFile = File(...),
+    ambient_track_id: str = Form(...),
+    bg_volume: float = Form(default=0.3),
+    ducking: bool = Form(default=True),
+):
+    from stack.core.audio_utils import mix_audio as _mix
+
+    tracks = await _db.list_ambient_tracks()
+    track = next((t for t in tracks if t["id"] == ambient_track_id), None)
+    if not track:
+        raise HTTPException(404, f"Track '{ambient_track_id}' not found")
+
+    ambient_path = Path(track["file_path"])
+    if not ambient_path.exists():
+        raise HTTPException(404, "Ambient file not found")
+
+    voice_bytes = await voice_audio.read()
+    voice_arr, voice_sr = _load_audio(voice_bytes)
+    bg_arr, bg_sr = _load_audio(str(ambient_path), target_sr=voice_sr)
+
+    mixed = _mix(voice_arr, bg_arr, voice_vol=1.0, bg_vol=bg_volume, ducking=ducking)
+    wav_bytes = _save_wav(mixed, voice_sr)
+
+    return Response(content=wav_bytes, media_type="audio/wav")
+
+
+# --- Streaming TTS ---
+
+
+@router.post("/voice/synthesize/stream")
+async def synthesize_stream(
+    text: str = Form(...),
+    ref_text: str = Form(default=""),
+    speed: float = Form(default=1.0),
+    cfg_strength: float = Form(default=1.0),
+    nfe_step: int = Form(default=32),
+    sway_sampling_coef: float = Form(default=-1.0),
+    remove_silence: bool = Form(default=False),
+    seed: str = Form(default=""),
+    cross_fade_duration: float = Form(default=0.15),
+    preset_id: str = Form(default=""),
+):
+    endpoint = _get_service_endpoint("f5-tts")
+    if not endpoint:
+        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+
+    text = await _db.apply_pronunciations(text)
+
+    ref_audio_bytes = None
+    ref_audio_filename = "ref.wav"
+    if preset_id:
+        manifest = _load_manifest()
+        preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
+        if preset:
+            ref_text = ref_text or preset.get("ref_text", "")
+            audio_path = _voices_dir() / preset["file"]
+            if audio_path.exists():
+                ref_audio_bytes = audio_path.read_bytes()
+                ref_audio_filename = preset["file"]
+
+    async def generate_and_stream():
+        async with httpx.AsyncClient(timeout=120) as client:
+            data = {
+                "text": text, "ref_text": ref_text, "speed": str(speed),
+                "cfg_strength": str(cfg_strength), "nfe_step": str(nfe_step),
+                "sway_sampling_coef": str(sway_sampling_coef),
+                "remove_silence": str(remove_silence).lower(),
+                "seed": seed, "cross_fade_duration": str(cross_fade_duration),
+            }
+            files = {}
+            if ref_audio_bytes:
+                files["ref_audio"] = (ref_audio_filename, ref_audio_bytes, "audio/wav")
+
+            async with client.stream(
+                "POST",
+                f"{endpoint}/v1/audio/speech/stream",
+                data=data,
+                files=files if files else None,
+            ) as resp:
+                if resp.status_code != 200:
+                    body = await resp.aread()
+                    raise HTTPException(500, body.decode()[:200])
+                async for chunk in resp.aiter_bytes(chunk_size=8192):
+                    yield chunk
+
+    return StreamingResponse(
+        generate_and_stream(),
+        media_type="audio/wav",
+    )
+
+
+# --- WebSocket Streaming TTS ---
+
+
+@router.websocket("/ws/tts")
+async def ws_tts_stream(ws: WebSocket):
+    await ws.accept()
+    try:
+        while True:
+            msg = await ws.receive_json()
+            text = msg.get("text", "").strip()
+            if not text:
+                await ws.send_json({"type": "error", "message": "No text provided"})
+                continue
+
+            endpoint = _get_service_endpoint("f5-tts")
+            if not endpoint:
+                await ws.send_json({"type": "error", "message": "TTS service not running"})
+                continue
+
+            text = await _db.apply_pronunciations(text)
+            preset_id = msg.get("preset_id", "")
+            ref_text = msg.get("ref_text", "")
+            ref_audio_bytes = None
+            ref_audio_filename = "ref.wav"
+
+            if preset_id:
+                manifest = _load_manifest()
+                preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
+                if preset:
+                    ref_text = ref_text or preset.get("ref_text", "")
+                    audio_path = _voices_dir() / preset["file"]
+                    if audio_path.exists():
+                        ref_audio_bytes = audio_path.read_bytes()
+                        ref_audio_filename = preset["file"]
+
+            data = {
+                "text": text, "ref_text": ref_text,
+                "speed": str(msg.get("speed", 1.0)),
+                "cfg_strength": str(msg.get("cfg_strength", 2.0)),
+                "nfe_step": str(msg.get("nfe_step", 32)),
+                "sway_sampling_coef": str(msg.get("sway_sampling_coef", -1.0)),
+                "remove_silence": str(msg.get("remove_silence", False)).lower(),
+                "seed": str(msg.get("seed", "")),
+                "cross_fade_duration": str(msg.get("cross_fade_duration", 0.15)),
+            }
+            files = {}
+            if ref_audio_bytes:
+                files["ref_audio"] = (ref_audio_filename, ref_audio_bytes, "audio/wav")
+
+            try:
+                async with httpx.AsyncClient(timeout=120) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{endpoint}/v1/audio/speech/stream",
+                        data=data,
+                        files=files if files else None,
+                    ) as resp:
+                        total = 0
+                        async for chunk in resp.aiter_bytes(chunk_size=8192):
+                            total += len(chunk)
+                            await ws.send_bytes(chunk)
+                        duration = resp.headers.get("X-Duration", "0")
+                        await ws.send_json({"type": "done", "duration": float(duration), "bytes": total})
+            except Exception as e:
+                await ws.send_json({"type": "error", "message": str(e)})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass

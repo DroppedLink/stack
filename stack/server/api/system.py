@@ -1,0 +1,477 @@
+import uuid
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import HTMLResponse
+
+from stack.config import StackConfig
+from stack.core.arbiter import Arbiter
+from stack.core.registry import Registry
+from stack.core.supervisor import Supervisor
+from stack.database import Database
+from stack.models import (
+    EvaluateRequest,
+    EvaluateResponse,
+    ExecuteRequest,
+    ModelInfo,
+    ModelStatus,
+    PlanRequest,
+    PlanResponse,
+    RequestLogEntry,
+    RunningModel,
+    SystemStatus,
+    VllmStats,
+    Capabilities,
+    HardwareInfo,
+)
+from stack.server.api.services import _get_builtin_service
+
+router = APIRouter()
+
+_arbiter: Arbiter | None = None
+_supervisor: Supervisor | None = None
+_registry: Registry | None = None
+_db: Database | None = None
+_config: StackConfig | None = None
+_pending_plans: dict[str, dict] = {}
+
+
+def init_system(arbiter, supervisor, registry, db, config):
+    global _arbiter, _supervisor, _registry, _db, _config
+    _arbiter = arbiter
+    _supervisor = supervisor
+    _registry = registry
+    _db = db
+    _config = config
+
+
+@router.get("/system/status", response_model=SystemStatus)
+async def system_status():
+    models = await _db.list_models()
+    running = [m for m in models if m.status == ModelStatus.RUNNING]
+
+    running_infos = []
+    for m in running:
+        uptime = _supervisor.get_uptime(m.id)
+        info = _supervisor.get_info(m.id)
+        running_infos.append(
+            RunningModel(
+                id=m.id,
+                type=m.type.value,
+                memory_used_gb=round(
+                    info.memory_budget / (1024**3), 1
+                ) if info else 0,
+                endpoint=m.endpoint,
+                uptime_seconds=uptime,
+                requests_served=info.requests_served if info else 0,
+            )
+        )
+
+    caps = Capabilities()
+    for m in running:
+        for cap in m.capabilities:
+            match cap:
+                case "chat" | "completion":
+                    caps.chat_completion = True
+                case "image_generation":
+                    caps.image_generation = True
+                case "speech_to_text":
+                    caps.speech_to_text = True
+                case "text_to_speech":
+                    caps.text_to_speech = True
+                case "voice_cloning":
+                    caps.voice_cloning = True
+                case "vision":
+                    caps.vision = True
+
+    return SystemStatus(
+        memory=_arbiter.get_memory_state(),
+        running_models=running_infos,
+        capabilities=caps,
+        hardware=HardwareInfo(),
+    )
+
+
+@router.get("/models", response_model=list[ModelInfo])
+async def list_models():
+    return await _db.list_models()
+
+
+@router.get("/models/{model_id}", response_model=ModelInfo)
+async def get_model(model_id: str):
+    model = await _db.get_model(model_id)
+    if not model:
+        raise HTTPException(404, f"Model '{model_id}' not found")
+    return model
+
+
+@router.post("/models/{model_id}/start")
+async def start_model(model_id: str):
+    model = await _db.get_model(model_id)
+    if not model:
+        raise HTTPException(404, f"Model '{model_id}' not found")
+    if model.status == ModelStatus.RUNNING:
+        raise HTTPException(409, f"Model '{model_id}' is already running")
+
+    if not _arbiter.can_fit(model.estimated_vram):
+        all_models = await _db.list_models()
+        result = _arbiter.evaluate(model, all_models)
+        raise HTTPException(
+            409,
+            detail={
+                "message": (
+                    f"Not enough memory. Need {result['required_memory_gb']:.1f} GB, "
+                    f"have {result['available_memory_gb']:.1f} GB free."
+                ),
+                "conflicts": [c.model_dump() for c in result["conflicts"]],
+                "alternatives": [a for a in result["alternatives"]],
+            },
+        )
+
+    _arbiter.reserve(model_id, model.estimated_vram, model.priority)
+    await _db.update_status(model_id, ModelStatus.LOADING)
+
+    try:
+        svc = _get_builtin_service(model_id)
+        if svc:
+            info = await _supervisor.start_service(svc, model.estimated_vram)
+        else:
+            info = await _supervisor.start_model(model, model.estimated_vram)
+        endpoint = f"http://localhost:{info.port}"
+        await _db.update_status(model_id, ModelStatus.RUNNING, endpoint)
+        updated = await _db.get_model(model_id)
+        return {"status": "started", "model": updated}
+    except Exception as e:
+        _arbiter.release(model_id)
+        await _db.update_status(model_id, ModelStatus.ERROR)
+        raise HTTPException(500, f"Failed to start model: {e}")
+
+
+@router.post("/models/{model_id}/stop")
+async def stop_model(model_id: str):
+    model = await _db.get_model(model_id)
+    if not model:
+        raise HTTPException(404, f"Model '{model_id}' not found")
+    if model.status != ModelStatus.RUNNING:
+        raise HTTPException(409, f"Model '{model_id}' is not running")
+
+    await _supervisor.stop_model(model_id)
+    _arbiter.release(model_id)
+    await _db.update_status(model_id, ModelStatus.AVAILABLE)
+    return {"status": "stopped", "model_id": model_id}
+
+
+@router.post("/models/{model_id}/restart")
+async def restart_model(model_id: str):
+    model = await _db.get_model(model_id)
+    if not model:
+        raise HTTPException(404, f"Model '{model_id}' not found")
+
+    if model.status == ModelStatus.RUNNING:
+        await _supervisor.stop_model(model_id)
+        _arbiter.release(model_id)
+
+    return await start_model(model_id)
+
+
+@router.post("/evaluate", response_model=EvaluateResponse)
+async def evaluate(request: EvaluateRequest):
+    model = await _db.get_model(request.model_id)
+    if not model:
+        raise HTTPException(404, f"Model '{request.model_id}' not found")
+
+    all_models = await _db.list_models()
+    result = _arbiter.evaluate(model, all_models)
+
+    return EvaluateResponse(
+        feasible=result["feasible"],
+        required_memory_gb=result["required_memory_gb"],
+        available_memory_gb=result["available_memory_gb"],
+        conflicts=result["conflicts"],
+        alternatives=result["alternatives"],
+    )
+
+
+@router.post("/plan", response_model=PlanResponse)
+async def create_plan(request: PlanRequest):
+    plan_id = str(uuid.uuid4())[:8]
+    total_required = 0
+
+    for action in request.actions:
+        if action.get("action") == "start":
+            model = await _db.get_model(action["model_id"])
+            if model:
+                total_required += model.estimated_vram
+
+    plan = {
+        "plan_id": plan_id,
+        "actions": request.actions,
+        "feasible": total_required <= _arbiter.free_for_models,
+        "required_memory_gb": round(total_required / (1024**3), 1),
+        "available_memory_gb": round(_arbiter.free_for_models / (1024**3), 1),
+    }
+    _pending_plans[plan_id] = plan
+
+    return PlanResponse(**plan)
+
+
+@router.post("/execute")
+async def execute_plan(request: ExecuteRequest):
+    plan = _pending_plans.pop(request.plan_id, None)
+    if not plan:
+        raise HTTPException(404, f"Plan '{request.plan_id}' not found")
+
+    results = []
+    for action in plan["actions"]:
+        try:
+            if action["action"] == "start":
+                await start_model(action["model_id"])
+                results.append(
+                    {"model_id": action["model_id"], "status": "started"}
+                )
+            elif action["action"] == "stop":
+                await stop_model(action["model_id"])
+                results.append(
+                    {"model_id": action["model_id"], "status": "stopped"}
+                )
+        except HTTPException as e:
+            results.append(
+                {
+                    "model_id": action["model_id"],
+                    "status": "error",
+                    "detail": str(e.detail),
+                }
+            )
+
+    return {"plan_id": request.plan_id, "results": results}
+
+
+@router.get("/models/{model_id}/vllm-stats", response_model=VllmStats | None)
+async def get_vllm_stats(model_id: str):
+    model = await _db.get_model(model_id)
+    if not model:
+        raise HTTPException(404, f"Model '{model_id}' not found")
+    if model.status != ModelStatus.RUNNING or model.backend.value != "vllm":
+        return None
+    from stack.server.api.vllm_metrics import fetch_vllm_stats
+    return await fetch_vllm_stats()
+
+
+@router.get("/models/{model_id}/request-log", response_model=list[RequestLogEntry])
+async def get_request_log(model_id: str):
+    model = await _db.get_model(model_id)
+    if not model:
+        raise HTTPException(404, f"Model '{model_id}' not found")
+    if model.backend.value != "vllm":
+        return []
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            resp = await http.get("http://127.0.0.1:8000/requests")
+            resp.raise_for_status()
+            return resp.json()
+    except (httpx.ConnectError, httpx.TimeoutException):
+        return []
+
+
+@router.post("/registry/scan")
+async def trigger_scan():
+    discovered = await _registry.scan_all()
+    return {"scanned": len(discovered), "models": [m.id for m in discovered]}
+
+
+@router.get("/docs")
+async def api_docs():
+    return _API_DOCS
+
+
+@router.get("/docs/html")
+async def api_docs_html():
+    sections = _API_DOCS["sections"]
+    rows = []
+    for sec in sections:
+        auth_badge = ' <span style="background:#f59e0b;color:#000;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:600">AUTH REQUIRED</span>' if sec.get("auth_required") else ""
+        rows.append(f'<h2 style="color:#a78bfa;border-bottom:1px solid #333;padding-bottom:4px;margin-top:24px">{sec["name"]}{auth_badge}</h2>')
+        rows.append('<table style="width:100%;border-collapse:collapse;font-size:13px">')
+        rows.append('<tr style="background:#1e1e2e"><th style="text-align:left;padding:6px 8px;color:#9ca3af">Method</th><th style="text-align:left;padding:6px 8px;color:#9ca3af">Path</th><th style="text-align:left;padding:6px 8px;color:#9ca3af">Description</th></tr>')
+        for ep in sec["endpoints"]:
+            method_color = {"GET": "#34d399", "POST": "#60a5fa", "PATCH": "#fbbf24", "DELETE": "#f87171", "WS": "#22d3ee"}.get(ep["method"], "#9ca3af")
+            rows.append(f'<tr style="border-bottom:1px solid #1e1e2e"><td style="padding:6px 8px"><span style="color:{method_color};font-weight:600">{ep["method"]}</span></td><td style="padding:6px 8px;font-family:monospace;color:#e5e7eb">{ep["path"]}</td><td style="padding:6px 8px;color:#d1d5db">{ep["description"]}</td></tr>')
+        rows.append('</table>')
+
+    html = f"""<!DOCTYPE html>
+<html><head><title>Stack Voice API Docs</title>
+<style>body{{font-family:-apple-system,sans-serif;background:#0f0f17;color:#e5e7eb;max-width:960px;margin:0 auto;padding:24px}}
+h1{{color:#818cf8}}code{{background:#1e1e2e;padding:2px 6px;border-radius:3px;font-size:12px}}
+a{{color:#818cf8}}</style></head><body>
+<h1>Stack Voice API</h1>
+<p>Base URL: <code>{_API_DOCS['baseUrl']}</code></p>
+<p>Auth: <code>Authorization: Bearer &lt;api_key&gt;</code> (required for External API endpoints)</p>
+{''.join(rows)}
+<p style="margin-top:32px;color:#6b7280;font-size:11px">Generated by Stack Voice API v{_API_DOCS['version']}</p>
+</body></html>"""
+    return HTMLResponse(content=html)
+
+
+_API_DOCS = {
+    "name": "Stack Voice API",
+    "version": "1.0.0",
+    "baseUrl": "/api/v1",
+    "auth": {
+        "type": "Bearer Token",
+        "description": "External endpoints require an API key passed via Authorization header",
+        "header": "Authorization: Bearer <api_key>",
+        "protected_prefix": "/api/v1/voice/external",
+    },
+    "sections": [
+        {
+            "name": "System",
+            "endpoints": [
+                {"method": "GET", "path": "/system/status", "description": "Get system status including memory, running models, and capabilities", "response": "SystemStatus"},
+                {"method": "GET", "path": "/models", "description": "List all registered models", "response": "ModelInfo[]"},
+                {"method": "GET", "path": "/models/{model_id}", "description": "Get details for a specific model", "response": "ModelInfo"},
+                {"method": "POST", "path": "/models/{model_id}/start", "description": "Start a model (loads into memory)", "response": "{status, model}"},
+                {"method": "POST", "path": "/models/{model_id}/stop", "description": "Stop a running model", "response": "{status, model_id}"},
+                {"method": "POST", "path": "/models/{model_id}/restart", "description": "Restart a model", "response": "{status, model}"},
+                {"method": "POST", "path": "/registry/scan", "description": "Trigger model discovery scan", "response": "{scanned, models}"},
+            ],
+        },
+        {
+            "name": "Voice - STT (Speech-to-Text)",
+            "endpoints": [
+                {
+                    "method": "POST", "path": "/voice/transcribe",
+                    "description": "Transcribe audio using Whisper STT",
+                    "content_type": "multipart/form-data",
+                    "params": [
+                        {"name": "file", "type": "file", "required": True, "description": "Audio file (wav, mp3, webm, etc.)"},
+                        {"name": "language", "type": "string", "required": False, "description": "Language hint (e.g. 'en', 'es')"},
+                    ],
+                    "response": '{"text": "...", "language": "en", "duration": 5.2}',
+                },
+            ],
+        },
+        {
+            "name": "Voice - TTS (Text-to-Speech)",
+            "endpoints": [
+                {
+                    "method": "POST", "path": "/voice/synthesize",
+                    "description": "Synthesize speech. Saves to generation history automatically. Applies pronunciation dictionary.",
+                    "content_type": "multipart/form-data",
+                    "params": [
+                        {"name": "text", "type": "string", "required": True, "description": "Text to synthesize"},
+                        {"name": "ref_text", "type": "string", "required": False, "default": "", "description": "Reference text matching the voice sample"},
+                        {"name": "preset_id", "type": "string", "required": False, "default": "", "description": "Voice preset ID (resolves ref audio automatically)"},
+                        {"name": "ref_audio", "type": "file", "required": False, "description": "Custom reference audio for voice cloning"},
+                        {"name": "speed", "type": "float", "required": False, "default": 1.0, "description": "Speech speed (0.5-2.0)"},
+                        {"name": "cfg_strength", "type": "float", "required": False, "default": 2.0, "description": "How closely to match the reference voice (0.5-5.0)"},
+                        {"name": "nfe_step", "type": "int", "required": False, "default": 32, "description": "Quality steps (8-64). Higher = better but slower"},
+                        {"name": "sway_sampling_coef", "type": "float", "required": False, "default": -1.0, "description": "Variation (-1.0 consistent to 1.0 random)"},
+                        {"name": "remove_silence", "type": "bool", "required": False, "default": False, "description": "Remove silence from output"},
+                        {"name": "seed", "type": "string", "required": False, "default": "", "description": "Random seed for reproducibility"},
+                        {"name": "cross_fade_duration", "type": "float", "required": False, "default": 0.15, "description": "Cross-fade duration for long text chunks (seconds)"},
+                    ],
+                    "response": "audio/wav binary. Header: X-Generation-Id",
+                },
+                {
+                    "method": "POST", "path": "/voice/synthesize/stream",
+                    "description": "Stream synthesized audio in chunks for real-time playback",
+                    "content_type": "multipart/form-data",
+                    "params": "Same as /voice/synthesize",
+                    "response": "Streaming audio/wav chunks (8KB each)",
+                },
+                {
+                    "method": "POST", "path": "/voice/synthesize/markup",
+                    "description": "Synthesize with SSML-like markup tags. Supported: [slow]...[/slow] [fast]...[/fast] [whisper]...[/whisper] [break] [pause:Xs]",
+                    "content_type": "application/json",
+                    "params": [
+                        {"name": "text", "type": "string", "required": True, "description": "Text with markup tags"},
+                        {"name": "preset_id", "type": "string", "required": False, "description": "Voice preset ID"},
+                        {"name": "nfe_step", "type": "int", "required": False, "default": 32},
+                        {"name": "remove_silence", "type": "bool", "required": False, "default": False},
+                    ],
+                    "response": "audio/wav binary",
+                },
+            ],
+        },
+        {
+            "name": "Voice - Presets",
+            "endpoints": [
+                {"method": "GET", "path": "/voice/presets", "description": "List voice presets. Optional filters: ?q=search&emotion=warm&tag=spanish", "params": [{"name": "q", "type": "string", "required": False, "description": "Search name/description"}, {"name": "emotion", "type": "string", "required": False, "description": "Filter by emotion (warm, intense, soft, etc.)"}, {"name": "tag", "type": "string", "required": False, "description": "Filter by tag (spanish, dramatic, etc.)"}], "response": "VoicePreset[]"},
+                {"method": "GET", "path": "/voice/presets/{preset_id}/audio", "description": "Get preset reference audio file", "response": "audio/wav"},
+                {"method": "POST", "path": "/voice/presets", "description": "Create a new voice preset", "content_type": "multipart/form-data", "params": [{"name": "name", "type": "string", "required": True}, {"name": "audio", "type": "file", "required": True}, {"name": "ref_text", "type": "string"}, {"name": "description", "type": "string"}, {"name": "gender", "type": "string"}, {"name": "accent", "type": "string"}]},
+                {"method": "PATCH", "path": "/voice/presets/{preset_id}", "description": "Update a voice preset (name, description, audio, etc.)", "content_type": "multipart/form-data"},
+                {"method": "DELETE", "path": "/voice/presets/{preset_id}", "description": "Delete a voice preset and its audio file"},
+            ],
+        },
+        {
+            "name": "Voice - Generation History",
+            "endpoints": [
+                {"method": "GET", "path": "/voice/history", "description": "List generation history", "params": [{"name": "starred", "type": "bool", "required": False, "description": "Filter to starred only"}], "response": "GenerationRecord[]"},
+                {"method": "GET", "path": "/voice/history/{gen_id}/audio", "description": "Get audio for a generation", "response": "audio/wav"},
+                {"method": "PATCH", "path": "/voice/history/{gen_id}", "description": "Update generation (star, tags)", "content_type": "application/json", "params": [{"name": "starred", "type": "bool"}, {"name": "tags", "type": "string[]"}]},
+                {"method": "DELETE", "path": "/voice/history/{gen_id}", "description": "Delete a generation and its audio"},
+                {"method": "POST", "path": "/voice/history/{gen_id}/regenerate", "description": "Re-generate from saved parameters"},
+            ],
+        },
+        {
+            "name": "Voice - Pronunciation Dictionary",
+            "endpoints": [
+                {"method": "GET", "path": "/voice/pronunciations", "description": "List all pronunciation entries", "response": "PronunciationEntry[]"},
+                {"method": "POST", "path": "/voice/pronunciations", "description": "Add pronunciation rule (auto-applied during synthesis)", "content_type": "multipart/form-data", "params": [{"name": "word", "type": "string", "required": True}, {"name": "replacement", "type": "string", "required": True}, {"name": "description", "type": "string"}]},
+                {"method": "PATCH", "path": "/voice/pronunciations/{entry_id}", "description": "Update a pronunciation entry"},
+                {"method": "DELETE", "path": "/voice/pronunciations/{entry_id}", "description": "Delete a pronunciation entry"},
+            ],
+        },
+        {
+            "name": "Voice - Batch Generation",
+            "endpoints": [
+                {"method": "POST", "path": "/voice/batch", "description": "Start batch generation job", "content_type": "application/json", "params": [{"name": "texts", "type": "string[]", "required": True}, {"name": "preset_id", "type": "string"}, {"name": "speed", "type": "float", "default": 1.0}, {"name": "cfg_strength", "type": "float", "default": 2.0}, {"name": "nfe_step", "type": "int", "default": 32}], "response": '{"job_id": "...", "total": 5}'},
+                {"method": "GET", "path": "/voice/batch/{job_id}", "description": "Get batch job status", "response": '{"id", "status", "total", "completed", "error"}'},
+                {"method": "GET", "path": "/voice/batch/{job_id}/download", "description": "Download completed batch as ZIP of numbered WAVs", "response": "application/zip"},
+            ],
+        },
+        {
+            "name": "Voice - Dialogue",
+            "endpoints": [
+                {"method": "POST", "path": "/voice/dialogue/preview", "description": "Parse dialogue script and return speakers/lines without generating", "content_type": "application/json", "params": [{"name": "script", "type": "string", "required": True, "description": "Format: [Speaker]: Their line"}, {"name": "speaker_presets", "type": "object", "description": "Map of speaker name to preset ID"}], "response": '{"speakers": [...], "line_count": N, "lines": [...]}'},
+                {"method": "POST", "path": "/voice/dialogue", "description": "Generate multi-speaker dialogue audio", "content_type": "application/json", "params": "Same as preview + synthesis params", "response": "audio/wav binary"},
+            ],
+        },
+        {
+            "name": "Voice - A/B Compare",
+            "endpoints": [
+                {"method": "POST", "path": "/voice/compare/{preset_id}", "description": "Generate audio with a specific preset for A/B comparison", "content_type": "multipart/form-data", "params": [{"name": "text", "type": "string", "required": True}, {"name": "speed", "type": "float"}, {"name": "cfg_strength", "type": "float"}, {"name": "nfe_step", "type": "int"}], "response": "audio/wav binary"},
+            ],
+        },
+        {
+            "name": "Voice - Ambient Mixer",
+            "endpoints": [
+                {"method": "GET", "path": "/voice/ambient", "description": "List ambient background tracks", "response": "AmbientTrack[]"},
+                {"method": "POST", "path": "/voice/ambient", "description": "Upload an ambient background track", "content_type": "multipart/form-data", "params": [{"name": "name", "type": "string", "required": True}, {"name": "audio", "type": "file", "required": True}, {"name": "category", "type": "string"}]},
+                {"method": "DELETE", "path": "/voice/ambient/{track_id}", "description": "Delete an ambient track"},
+                {"method": "POST", "path": "/voice/mix", "description": "Mix voice audio with ambient background. Supports ducking.", "content_type": "multipart/form-data", "params": [{"name": "voice_audio", "type": "file", "required": True}, {"name": "ambient_track_id", "type": "string", "required": True}, {"name": "bg_volume", "type": "float", "default": 0.3}, {"name": "ducking", "type": "bool", "default": True}], "response": "audio/wav binary"},
+            ],
+        },
+        {
+            "name": "WebSocket - Streaming TTS",
+            "endpoints": [
+                {
+                    "method": "WS", "path": "/ws/tts",
+                    "description": "WebSocket for real-time TTS streaming. Send JSON commands, receive binary audio chunks.",
+                    "send": '{"text": "...", "preset_id": "...", "speed": 1.0, "cfg_strength": 2.0, "nfe_step": 32, "sway_sampling_coef": -1.0, "remove_silence": false, "seed": "", "cross_fade_duration": 0.15}',
+                    "receive": "Binary WAV chunks followed by JSON: {type: 'done', duration: N, bytes: N} or {type: 'error', message: '...'}",
+                },
+            ],
+        },
+        {
+            "name": "External API (requires API key)",
+            "auth_required": True,
+            "endpoints": [
+                {"method": "GET", "path": "/voice/external/health", "description": "Check STT/TTS service availability", "response": '{"stt": "running|down", "tts": "running|down"}'},
+                {"method": "GET", "path": "/voice/external/presets", "description": "List presets for external consumers", "response": "[{id, name, description, gender, accent}]"},
+                {"method": "POST", "path": "/voice/external/synthesize", "description": "Synthesize speech from JSON. Preset audio resolved server-side.", "content_type": "application/json", "params": [{"name": "text", "type": "string", "required": True}, {"name": "preset_id", "type": "string"}, {"name": "speed", "type": "float", "default": 1.0}, {"name": "cfg_strength", "type": "float", "default": 2.0}, {"name": "nfe_step", "type": "int", "default": 32}], "response": "audio/wav binary"},
+                {"method": "POST", "path": "/voice/external/transcribe", "description": "Transcribe audio (binary body)", "content_type": "audio/wav", "response": '{"text": "..."}'},
+            ],
+        },
+    ],
+}
