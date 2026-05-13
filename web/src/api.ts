@@ -1,4 +1,4 @@
-import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry } from './types';
+import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration } from './types';
 
 const BASE = '/api/v1';
 
@@ -73,4 +73,31 @@ export const api = {
   addPronunciation: (data: FormData) => request<{ status: string; entry: PronunciationEntry }>('/voice/pronunciations', { method: 'POST', body: data }),
   updatePronunciation: (id: string, data: FormData) => request<{ status: string; entry: PronunciationEntry }>(`/voice/pronunciations/${id}`, { method: 'PATCH', body: data }),
   deletePronunciation: (id: string) => request<{ status: string }>(`/voice/pronunciations/${id}`, { method: 'DELETE' }),
+
+  // Music
+  listMusicPresets: () => request<MusicPreset[]>('/music/presets'),
+  createMusicPreset: (data: { name: string; config: MusicConfig }) =>
+    request<{ status: string; preset: MusicPreset }>('/music/presets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+  updateMusicPreset: (id: string, data: { name?: string; config?: MusicConfig }) =>
+    request<{ status: string; preset: MusicPreset }>(`/music/presets/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+  deleteMusicPreset: (id: string) =>
+    request<{ status: string }>(`/music/presets/${id}`, { method: 'DELETE' }),
+  generateMusic: (config: MusicConfig) =>
+    request<{ status: string; id: string }>('/music/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config }),
+    }),
+  getMusicGeneration: (id: string) =>
+    request<MusicGeneration>(`/music/generate/${id}`),
+  getMusicGenerationAudio: (id: string) =>
+    requestBlob(`/music/generate/${id}/audio`),
 };

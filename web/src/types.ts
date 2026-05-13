@@ -131,3 +131,43 @@ export interface RequestLogEntry {
   status: string;
   error_message: string;
 }
+
+export interface MusicConfig {
+  title: string;
+  lyrics: string;
+  genre: string;
+  sub_style: string;
+  tempo: string;
+  mood: string;
+  instrumentation: string;
+  duration: number;
+  language: string;
+}
+
+export interface MusicPreset {
+  id: string;
+  name: string;
+  config: MusicConfig;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MusicGeneration {
+  id: string;
+  config: MusicConfig;
+  audio_path: string | null;
+  status: string;
+  created_at: string;
+  starred: boolean;
+  tags: string[];
+}
+
+export interface MusicConfigCard {
+  id: string;
+  config: MusicConfig;
+  source: 'llm' | 'manual' | 'cloned';
+  selected: boolean;
+  generating: boolean;
+  generationId: string | null;
+  editing: boolean;
+}
