@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { api } from '../api';
+import { ModelInfo } from '../types';
 import { useToast } from '../components/Toast';
+import { ServiceStatusLights } from '../components/ServiceStatusLights';
 
 interface VoiceMessage {
   role: 'user' | 'assistant';
@@ -8,7 +10,18 @@ interface VoiceMessage {
   audioUrl?: string;
 }
 
-export function VoiceChatView() {
+interface Props {
+  models: ModelInfo[];
+  onStart: (id: string) => void;
+}
+
+export function VoiceChatView({ models, onStart }: Props) {
+  const requiredServices = [
+    { id: 'whisper-stt', label: 'Whisper' },
+    { id: 'qwen-122b', label: 'Qwen LLM' },
+    { id: 'f5-tts', label: 'F5-TTS' },
+  ];
+  const allRunning = requiredServices.every((s) => models.some((m) => m.id === s.id && m.status === 'running'));
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [messages, setMessages] = useState<VoiceMessage[]>([]);
@@ -122,8 +135,14 @@ export function VoiceChatView() {
     <div className="flex h-full flex-col">
       {/* Top bar */}
       <div className="flex items-center justify-between border-b border-gray-200 dark:border-gray-800 px-4 py-2">
-        <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-300">Voice Chat</h2>
+        <div className="flex items-center gap-4">
+          <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-300">Voice Chat</h2>
+          <ServiceStatusLights models={models} services={requiredServices} />
+        </div>
         <div className="flex items-center gap-3">
+          {!allRunning && (
+            <button onClick={() => requiredServices.forEach(s => { if (!models.some(m => m.id === s.id && m.status === 'running')) onStart(s.id); })} className="rounded px-2 py-1 text-[11px] font-medium bg-blue-600/15 text-blue-700 dark:text-blue-400 hover:bg-blue-600/25 transition-colors">Start All</button>
+          )}
           <span className={`text-xs font-medium ${statusColor}`}>{statusText}</span>
           {messages.length > 0 && (
             <button onClick={clearConversation} className="rounded px-2 py-1 text-[11px] text-gray-500 dark:text-gray-400 hover:text-red-500 dark:hover:text-red-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">Clear</button>
