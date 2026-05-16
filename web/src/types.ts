@@ -200,3 +200,14 @@ export interface MusicSample {
   filename: string;
   created_at: string;
 }
+
+export interface ActivityEntry {
+  id: string;
+  timestamp: string;
+  type: string;
+  title: string;
+  description: string | null;
+  service_id: string | null;
+  status: string;
+  metadata: Record<string, any> | null;
+}

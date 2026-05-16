@@ -102,6 +102,9 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode }: Props) {
 
     try {
       const result = await api.generateMusic(card.config);
+      if (result.auto_started) {
+        addToast('ACE-Step auto-started — generation will begin shortly', 'info');
+      }
       setCards((prev) => prev.map((c) => c.id === id ? { ...c, generationId: result.id } : c));
 
       let pollAttempts = 0;
@@ -169,9 +172,9 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode }: Props) {
         onToggleLibrary={() => setShowLibrary(!showLibrary)}
       />
       {error && (
-        <div className="flex items-center justify-between border-b border-red-800 bg-red-900/30 px-4 py-2">
-          <p className="text-xs text-red-400">{error}</p>
-          <button onClick={() => setError(null)} className="ml-3 text-xs text-red-400 hover:text-red-300">&times;</button>
+        <div className="flex items-center justify-between border-b border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/30 px-4 py-2">
+          <p className="text-xs text-red-600 dark:text-red-400">{error}</p>
+          <button onClick={() => setError(null)} className="ml-3 text-xs text-red-600 dark:text-red-400 hover:text-red-500 dark:hover:text-red-300">&times;</button>
         </div>
       )}
       <div className="flex flex-1 overflow-hidden">

@@ -79,18 +79,18 @@ export function MusicLibrary() {
   return (
     <div className="flex h-full flex-col">
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-gray-800 px-4 py-2">
+      <div className="flex items-center justify-between border-b border-gray-200 dark:border-gray-800 px-4 py-2">
         <div className="flex items-center gap-3">
-          <div className="flex rounded-lg border border-gray-800 overflow-hidden">
+          <div className="flex rounded-lg border border-gray-200 dark:border-gray-800 overflow-hidden">
             <button
               onClick={() => setTab('generations')}
-              className={`px-3 py-1 text-xs transition-colors ${tab === 'generations' ? 'bg-gray-800 text-violet-300' : 'text-gray-400 hover:text-gray-200'}`}
+              className={`px-3 py-1 text-xs transition-colors ${tab === 'generations' ? 'bg-gray-100 dark:bg-gray-800 text-violet-700 dark:text-violet-300' : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'}`}
             >
               Generations ({generations.filter((g) => g.status === 'completed').length})
             </button>
             <button
               onClick={() => setTab('samples')}
-              className={`px-3 py-1 text-xs transition-colors ${tab === 'samples' ? 'bg-gray-800 text-violet-300' : 'text-gray-400 hover:text-gray-200'}`}
+              className={`px-3 py-1 text-xs transition-colors ${tab === 'samples' ? 'bg-gray-100 dark:bg-gray-800 text-violet-700 dark:text-violet-300' : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'}`}
             >
               Samples ({samples.length})
             </button>
@@ -100,13 +100,13 @@ export function MusicLibrary() {
           <div className="flex items-center gap-2">
             <button
               onClick={() => setFilter('all')}
-              className={`px-2 py-0.5 text-xs rounded ${filter === 'all' ? 'text-violet-300' : 'text-gray-500 hover:text-gray-300'}`}
+              className={`px-2 py-0.5 text-xs rounded ${filter === 'all' ? 'text-violet-700 dark:text-violet-300' : 'text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300'}`}
             >
               All
             </button>
             <button
               onClick={() => setFilter('starred')}
-              className={`px-2 py-0.5 text-xs rounded ${filter === 'starred' ? 'text-violet-300' : 'text-gray-500 hover:text-gray-300'}`}
+              className={`px-2 py-0.5 text-xs rounded ${filter === 'starred' ? 'text-violet-700 dark:text-violet-300' : 'text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300'}`}
             >
               Starred
             </button>
@@ -134,22 +134,22 @@ export function MusicLibrary() {
         {tab === 'generations' ? (
           completed.length === 0 ? (
             <div className="flex h-full items-center justify-center">
-              <p className="text-xs text-gray-600">No completed generations yet</p>
+              <p className="text-xs text-gray-400 dark:text-gray-600">No completed generations yet</p>
             </div>
           ) : (
             completed.map((gen) => (
-              <div key={gen.id} className="rounded-lg border border-gray-800 bg-gray-900 p-3 space-y-2">
+              <div key={gen.id} className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-3 space-y-2">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <h3 className="text-sm font-medium truncate">{gen.config.title || 'Untitled'}</h3>
-                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5 text-[11px] text-gray-500">
+                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5 text-[11px] text-gray-400 dark:text-gray-500">
                       {gen.config.genre && <span>{gen.config.genre}{gen.config.sub_style ? ` — ${gen.config.sub_style}` : ''}</span>}
                       {gen.config.mood && <span>{gen.config.mood}</span>}
                       <span>{gen.config.duration}s</span>
                       {gen.config.instrumental && <span>Instrumental</span>}
                     </div>
                   </div>
-                  <span className="text-[10px] text-gray-600 whitespace-nowrap">{formatDate(gen.created_at)}</span>
+                  <span className="text-[10px] text-gray-400 dark:text-gray-600 whitespace-nowrap">{formatDate(gen.created_at)}</span>
                 </div>
 
                 {gen.audio_path && (
@@ -161,23 +161,23 @@ export function MusicLibrary() {
                 <div className="flex items-center gap-1.5">
                   <button
                     onClick={() => toggleStar(gen)}
-                    className={`rounded px-2 py-1 text-xs transition-colors ${gen.starred ? 'text-yellow-400 hover:text-yellow-300' : 'text-gray-500 hover:text-gray-300'}`}
+                    className={`rounded px-2 py-1 text-xs transition-colors ${gen.starred ? 'text-yellow-500 dark:text-yellow-400 hover:text-yellow-600 dark:hover:text-yellow-300' : 'text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300'}`}
                   >
                     {gen.starred ? '★' : '☆'}
                   </button>
                   <button
                     onClick={() => downloadAudio(gen)}
-                    className="rounded px-2 py-1 text-xs text-gray-400 hover:text-gray-200 hover:bg-gray-800 transition-colors"
+                    className="rounded px-2 py-1 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
                   >
                     Download
                   </button>
                   {confirmDelete === gen.id ? (
                     <div className="ml-auto flex gap-1">
-                      <button onClick={() => deleteGen(gen.id)} className="rounded bg-red-900/60 px-2 py-1 text-xs text-red-300 hover:bg-red-900">Delete</button>
-                      <button onClick={() => setConfirmDelete(null)} className="rounded px-2 py-1 text-xs text-gray-400">Cancel</button>
+                      <button onClick={() => deleteGen(gen.id)} className="rounded bg-red-100 dark:bg-red-900/60 px-2 py-1 text-xs text-red-700 dark:text-red-300 hover:bg-red-200 dark:hover:bg-red-900">Delete</button>
+                      <button onClick={() => setConfirmDelete(null)} className="rounded px-2 py-1 text-xs text-gray-500 dark:text-gray-400">Cancel</button>
                     </div>
                   ) : (
-                    <button onClick={() => setConfirmDelete(gen.id)} className="ml-auto rounded px-2 py-1 text-xs text-gray-500 hover:text-red-400 transition-colors">
+                    <button onClick={() => setConfirmDelete(gen.id)} className="ml-auto rounded px-2 py-1 text-xs text-gray-400 dark:text-gray-500 hover:text-red-600 dark:hover:text-red-400 transition-colors">
                       Delete
                     </button>
                   )}
@@ -188,14 +188,14 @@ export function MusicLibrary() {
         ) : (
           samples.length === 0 ? (
             <div className="flex h-full items-center justify-center">
-              <p className="text-xs text-gray-600">No samples uploaded yet</p>
+              <p className="text-xs text-gray-400 dark:text-gray-600">No samples uploaded yet</p>
             </div>
           ) : (
             samples.map((s) => (
-              <div key={s.id} className="rounded-lg border border-gray-800 bg-gray-900 p-3 space-y-2">
+              <div key={s.id} className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-3 space-y-2">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-medium truncate">{s.name}</h3>
-                  <span className="text-[10px] text-gray-600">{formatDate(s.created_at)}</span>
+                  <span className="text-[10px] text-gray-400 dark:text-gray-600">{formatDate(s.created_at)}</span>
                 </div>
                 <audio controls className="h-7 w-full" preload="none">
                   <source src={`/api/v1/music/samples/${s.id}/audio`} type="audio/mpeg" />
@@ -203,11 +203,11 @@ export function MusicLibrary() {
                 <div className="flex items-center">
                   {confirmDeleteSample === s.id ? (
                     <div className="ml-auto flex gap-1">
-                      <button onClick={() => deleteSample(s.id)} className="rounded bg-red-900/60 px-2 py-1 text-xs text-red-300 hover:bg-red-900">Delete</button>
-                      <button onClick={() => setConfirmDeleteSample(null)} className="rounded px-2 py-1 text-xs text-gray-400">Cancel</button>
+                      <button onClick={() => deleteSample(s.id)} className="rounded bg-red-100 dark:bg-red-900/60 px-2 py-1 text-xs text-red-700 dark:text-red-300 hover:bg-red-200 dark:hover:bg-red-900">Delete</button>
+                      <button onClick={() => setConfirmDeleteSample(null)} className="rounded px-2 py-1 text-xs text-gray-500 dark:text-gray-400">Cancel</button>
                     </div>
                   ) : (
-                    <button onClick={() => setConfirmDeleteSample(s.id)} className="ml-auto rounded px-2 py-1 text-xs text-gray-500 hover:text-red-400 transition-colors">
+                    <button onClick={() => setConfirmDeleteSample(s.id)} className="ml-auto rounded px-2 py-1 text-xs text-gray-400 dark:text-gray-500 hover:text-red-600 dark:hover:text-red-400 transition-colors">
                       Delete
                     </button>
                   )}

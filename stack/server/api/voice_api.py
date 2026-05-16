@@ -5,6 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from stack.config import StackConfig
+from stack.core.arbiter import Arbiter
+from stack.core.autostart import ensure_service_running
 from stack.server.api.auth import require_api_key
 
 router = APIRouter(prefix="/api/v1/voice/external", dependencies=[Depends(require_api_key)])
@@ -25,13 +28,17 @@ class SynthesizeRequest(BaseModel):
 _supervisor = None
 _db = None
 _voices_dir = None
+_config = None
+_arbiter = None
 
 
-def init_voice_api(supervisor, db, voices_dir):
-    global _supervisor, _db, _voices_dir
+def init_voice_api(supervisor, db, voices_dir, config=None, arbiter=None):
+    global _supervisor, _db, _voices_dir, _config, _arbiter
     _supervisor = supervisor
     _db = db
     _voices_dir = voices_dir
+    _config = config
+    _arbiter = arbiter
 
 
 def _get_service_endpoint(service_id: str) -> str | None:
@@ -62,6 +69,14 @@ async def list_presets():
 
 @router.post("/synthesize")
 async def external_synthesize(req: SynthesizeRequest):
+    # Auto-start F5-TTS if needed
+    if _config and _arbiter:
+        success, _was_running, err = await ensure_service_running(
+            "f5-tts", _supervisor, _db, _config, _arbiter,
+        )
+        if not success:
+            raise HTTPException(503, err)
+
     endpoint = _get_service_endpoint("f5-tts")
     if not endpoint:
         raise HTTPException(409, "F5-TTS service is not running")
@@ -119,6 +134,14 @@ async def external_synthesize(req: SynthesizeRequest):
 
 @router.post("/transcribe")
 async def external_transcribe(audio: bytes, language: str | None = None):
+    # Auto-start Whisper STT if needed
+    if _config and _arbiter:
+        success, _was_running, err = await ensure_service_running(
+            "whisper-stt", _supervisor, _db, _config, _arbiter,
+        )
+        if not success:
+            raise HTTPException(503, err)
+
     endpoint = _get_service_endpoint("whisper-stt")
     if not endpoint:
         raise HTTPException(409, "Whisper STT service is not running")

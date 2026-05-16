@@ -178,9 +178,9 @@ export function MusicChatPanel({ selectedCard, language, onConfigGenerated, onCo
   return (
     <div className="flex h-full flex-col">
       {selectedCard && (
-        <div className="flex items-center gap-2 border-b border-gray-800 bg-gray-900/50 px-4 py-1.5">
-          <span className="text-xs text-violet-400">Editing:</span>
-          <span className="text-xs text-gray-300 truncate">{selectedCard.config.title || 'Untitled'}</span>
+        <div className="flex items-center gap-2 border-b border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900/50 px-4 py-1.5">
+          <span className="text-xs text-violet-600 dark:text-violet-400">Editing:</span>
+          <span className="text-xs text-gray-600 dark:text-gray-300 truncate">{selectedCard.config.title || 'Untitled'}</span>
         </div>
       )}
 
@@ -188,8 +188,8 @@ export function MusicChatPanel({ selectedCard, language, onConfigGenerated, onCo
         {messages.length === 0 && (
           <div className="flex h-full items-center justify-center">
             <div className="text-center">
-              <p className="text-sm text-gray-600 mb-2">Describe the song you want to create</p>
-              <p className="text-xs text-gray-700">e.g. "Make a song with Hey Jude lyrics but sounding like Taylor Swift"</p>
+              <p className="text-sm text-gray-400 dark:text-gray-600 mb-2">Describe the song you want to create</p>
+              <p className="text-xs text-gray-300 dark:text-gray-700">e.g. "Make a song with Hey Jude lyrics but sounding like Taylor Swift"</p>
             </div>
           </div>
         )}
@@ -198,17 +198,17 @@ export function MusicChatPanel({ selectedCard, language, onConfigGenerated, onCo
           {messages.map((msg, i) => (
             <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
               <div className={`max-w-[85%] rounded-lg px-4 py-2.5 text-sm leading-relaxed ${
-                msg.role === 'user' ? 'bg-gray-700 text-gray-100' : 'bg-gray-800 text-gray-300'
+                msg.role === 'user' ? 'bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-gray-100' : 'bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300'
               }`}>
                 {msg.role === 'assistant' && msg.reasoning && (
                   <details className="mb-2">
-                    <summary className="cursor-pointer text-xs text-gray-500 hover:text-gray-400">Thinking...</summary>
-                    <pre className="mt-1 whitespace-pre-wrap text-xs text-gray-500 max-h-64 overflow-y-auto">{msg.reasoning}</pre>
+                    <summary className="cursor-pointer text-xs text-gray-400 dark:text-gray-500 hover:text-gray-500 dark:hover:text-gray-400">Thinking...</summary>
+                    <pre className="mt-1 whitespace-pre-wrap text-xs text-gray-400 dark:text-gray-500 max-h-64 overflow-y-auto">{msg.reasoning}</pre>
                   </details>
                 )}
                 <div className="whitespace-pre-wrap">{msg.content}</div>
                 {streaming && msg.role === 'assistant' && !msg.content && !msg.reasoning && (
-                  <span className="inline-block h-4 w-1 animate-pulse bg-gray-400" />
+                  <span className="inline-block h-4 w-1 animate-pulse bg-gray-300 dark:bg-gray-400" />
                 )}
               </div>
             </div>
@@ -218,12 +218,12 @@ export function MusicChatPanel({ selectedCard, language, onConfigGenerated, onCo
       </div>
 
       {error && (
-        <div className="border-t border-gray-800 bg-gray-900/50 px-4 py-2">
-          <p className="text-xs text-red-400">{error}</p>
+        <div className="border-t border-gray-200 dark:border-gray-800 bg-red-50 dark:bg-gray-900/50 px-4 py-2">
+          <p className="text-xs text-red-600 dark:text-red-400">{error}</p>
         </div>
       )}
 
-      <div className="border-t border-gray-800 px-4 py-3">
+      <div className="border-t border-gray-200 dark:border-gray-800 px-4 py-3">
         <div className="flex gap-2">
           <textarea
             value={input}
@@ -231,7 +231,7 @@ export function MusicChatPanel({ selectedCard, language, onConfigGenerated, onCo
             onKeyDown={handleKeyDown}
             placeholder="Describe your song..."
             rows={2}
-            className="flex-1 resize-none rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 placeholder-gray-500 focus:border-gray-600 focus:outline-none"
+            className="flex-1 resize-none rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-200 placeholder-gray-400 dark:placeholder-gray-500 focus:border-gray-300 dark:focus:border-gray-600 focus:outline-none"
             disabled={streaming}
           />
           {streaming ? (

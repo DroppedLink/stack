@@ -9,12 +9,14 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket,
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from stack.config import StackConfig
+from stack.core.arbiter import Arbiter
 from stack.core.audio_utils import (
     load_audio as _load_audio,
     concat_audio as _concat_audio,
     generate_silence as _generate_silence,
     save_wav as _save_wav,
 )
+from stack.core.autostart import ensure_service_running
 from stack.core.batch import create_job, get_job, run_job, job_to_zip
 from stack.core.dialogue import parse_dialogue as _parse_dialogue, detect_speakers as _detect_speakers
 from stack.core.markup import parse_markup
@@ -28,13 +30,15 @@ router = APIRouter()
 _supervisor: Supervisor | None = None
 _config: StackConfig | None = None
 _db: Database | None = None
+_arbiter: Arbiter | None = None
 
 
-def init_voice(supervisor: Supervisor, config: StackConfig, db: Database):
-    global _supervisor, _config, _db
+def init_voice(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):
+    global _supervisor, _config, _db, _arbiter
     _supervisor = supervisor
     _config = config
     _db = db
+    _arbiter = arbiter
 
 
 def _voices_dir() -> Path:
@@ -65,9 +69,16 @@ async def transcribe_audio(
     file: UploadFile = File(...),
     language: str | None = Form(default=None),
 ):
+    # Auto-start Whisper STT if needed
+    success, was_running, err = await ensure_service_running(
+        "whisper-stt", _supervisor, _db, _config, _arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
+
     endpoint = _get_service_endpoint("whisper-stt")
     if not endpoint:
-        raise HTTPException(409, "Whisper STT service is not running. Start it first.")
+        raise HTTPException(503, "Whisper STT service failed to start")
 
     async with httpx.AsyncClient(timeout=120) as client:
         resp = await client.post(
@@ -75,7 +86,16 @@ async def transcribe_audio(
             files={"file": (file.filename, await file.read(), file.content_type)},
             data={"language": language} if language else {},
         )
-        return resp.json()
+        result = resp.json()
+        await _db.log_activity(
+            "voice",
+            "Speech transcription completed",
+            description=f"Transcribed: {str(result.get('text', ''))[:80]}",
+            service_id="whisper-stt",
+            status="success",
+            metadata={"language": language},
+        )
+        return result
 
 
 # --- TTS ---
@@ -95,9 +115,16 @@ async def synthesize_speech(
     ref_audio: UploadFile | None = File(default=None),
     preset_id: str = Form(default=""),
 ):
+    # Auto-start F5-TTS if needed
+    success, _was_running, err = await ensure_service_running(
+        "f5-tts", _supervisor, _db, _config, _arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
+
     endpoint = _get_service_endpoint("f5-tts")
     if not endpoint:
-        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+        raise HTTPException(503, "F5-TTS service failed to start")
 
     text = await _db.apply_pronunciations(text)
 
@@ -158,6 +185,15 @@ async def synthesize_speech(
             "sway_sampling_coef": sway_sampling_coef, "seed": seed,
             "remove_silence": remove_silence,
         },
+    )
+
+    await _db.log_activity(
+        "voice",
+        "Voice synthesis completed",
+        description=f"Text: {text[:80]}{'...' if len(text) > 80 else ''} ({round(duration, 1)}s)",
+        service_id="f5-tts",
+        status="success",
+        metadata={"duration": round(duration, 2), "preset_id": preset_id or None},
     )
 
     return Response(content=audio_bytes, media_type=content_type, headers={"X-Generation-Id": gen_id})
@@ -333,7 +369,15 @@ async def regenerate_from_history(gen_id: str):
 
     endpoint = _get_service_endpoint("f5-tts")
     if not endpoint:
-        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+        # Auto-start F5-TTS if needed
+        success, _was_running, err = await ensure_service_running(
+            "f5-tts", _supervisor, _db, _config, _arbiter,
+        )
+        if not success:
+            raise HTTPException(503, err)
+        endpoint = _get_service_endpoint("f5-tts")
+        if not endpoint:
+            raise HTTPException(503, "F5-TTS service failed to start")
 
     text = await _db.apply_pronunciations(record.text)
     params = record.params
@@ -424,9 +468,16 @@ async def delete_pronunciation(entry_id: str):
 
 @router.post("/voice/batch")
 async def start_batch(req: BatchRequest):
+    # Auto-start F5-TTS if needed
+    success, _was_running, err = await ensure_service_running(
+        "f5-tts", _supervisor, _db, _config, _arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
+
     endpoint = _get_service_endpoint("f5-tts")
     if not endpoint:
-        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+        raise HTTPException(503, "F5-TTS service failed to start")
 
     if not req.texts:
         raise HTTPException(400, "No texts provided")
@@ -479,9 +530,16 @@ async def download_batch(job_id: str):
 
 @router.post("/voice/synthesize/markup")
 async def synthesize_markup(req: MarkupSynthesizeRequest):
+    # Auto-start F5-TTS if needed
+    success, _was_running, err = await ensure_service_running(
+        "f5-tts", _supervisor, _db, _config, _arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
+
     endpoint = _get_service_endpoint("f5-tts")
     if not endpoint:
-        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+        raise HTTPException(503, "F5-TTS service failed to start")
 
     text = await _db.apply_pronunciations(req.text)
     segments = parse_markup(text)
@@ -565,9 +623,16 @@ async def preview_dialogue(req: DialogueRequest):
 
 @router.post("/voice/dialogue")
 async def synthesize_dialogue(req: DialogueRequest):
+    # Auto-start F5-TTS if needed
+    success, _was_running, err = await ensure_service_running(
+        "f5-tts", _supervisor, _db, _config, _arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
+
     endpoint = _get_service_endpoint("f5-tts")
     if not endpoint:
-        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+        raise HTTPException(503, "F5-TTS service failed to start")
 
     lines = _parse_dialogue(req.script)
     if not lines:
@@ -643,9 +708,16 @@ async def synthesize_dialogue(req: DialogueRequest):
 
 @router.post("/voice/compare/{preset_id}")
 async def compare_generate(preset_id: str, text: str = Form(...), speed: float = Form(default=1.0), cfg_strength: float = Form(default=1.0), nfe_step: int = Form(default=32)):
+    # Auto-start F5-TTS if needed
+    success, _was_running, err = await ensure_service_running(
+        "f5-tts", _supervisor, _db, _config, _arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
+
     endpoint = _get_service_endpoint("f5-tts")
     if not endpoint:
-        raise HTTPException(409, "F5-TTS service is not running.")
+        raise HTTPException(503, "F5-TTS service failed to start")
 
     manifest = _load_manifest()
     preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
@@ -758,9 +830,16 @@ async def synthesize_stream(
     cross_fade_duration: float = Form(default=0.15),
     preset_id: str = Form(default=""),
 ):
+    # Auto-start F5-TTS if needed
+    success, _was_running, err = await ensure_service_running(
+        "f5-tts", _supervisor, _db, _config, _arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
+
     endpoint = _get_service_endpoint("f5-tts")
     if not endpoint:
-        raise HTTPException(409, "F5-TTS service is not running. Start it first.")
+        raise HTTPException(503, "F5-TTS service failed to start")
 
     text = await _db.apply_pronunciations(text)
 
@@ -823,8 +902,17 @@ async def ws_tts_stream(ws: WebSocket):
 
             endpoint = _get_service_endpoint("f5-tts")
             if not endpoint:
-                await ws.send_json({"type": "error", "message": "TTS service not running"})
-                continue
+                # Auto-start F5-TTS
+                success, _was_running, err = await ensure_service_running(
+                    "f5-tts", _supervisor, _db, _config, _arbiter,
+                )
+                if not success:
+                    await ws.send_json({"type": "error", "message": f"TTS service unavailable: {err}"})
+                    continue
+                endpoint = _get_service_endpoint("f5-tts")
+                if not endpoint:
+                    await ws.send_json({"type": "error", "message": "TTS service failed to start"})
+                    continue
 
             text = await _db.apply_pronunciations(text)
             preset_id = msg.get("preset_id", "")

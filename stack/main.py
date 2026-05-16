@@ -85,9 +85,9 @@ async def lifespan(app: FastAPI):
     supervisor.set_db(db)
     await supervisor.reconcile()
 
-    init_voice(supervisor, config, db)
-    init_music(supervisor, config, db)
-    init_voice_api(supervisor, db, _voices_dir())
+    init_voice(supervisor, config, db, arbiter)
+    init_music(supervisor, config, db, arbiter)
+    init_voice_api(supervisor, db, _voices_dir(), config, arbiter)
     init_auth(config.api_keys)
 
     app.state.arbiter = arbiter

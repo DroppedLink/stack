@@ -67,7 +67,7 @@ export function ResourcePlanner({
             {available.map((model) => (
               <div
                 key={model.id}
-                className="flex items-center justify-between rounded border border-gray-800 bg-gray-900 px-3 py-2"
+                className="flex items-center justify-between rounded border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 px-3 py-2"
               >
                 <div>
                   <span className="text-sm font-medium">{model.name}</span>

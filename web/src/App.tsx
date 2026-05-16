@@ -4,6 +4,7 @@ import { api } from './api';
 import { useWebSocket } from './hooks';
 import { ToastProvider, useToast } from './components/Toast';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ThemeProvider, useTheme } from './components/ThemeProvider';
 import { Overview } from './views/Overview';
 import { ModelCatalog } from './views/ModelCatalog';
 import { ModelDetail } from './views/ModelDetail';
@@ -14,8 +15,9 @@ import { MusicStudio } from './views/MusicStudio';
 import { MusicWizard } from './views/MusicWizard';
 import { HelpHub } from './views/HelpHub';
 import { ChatView } from './views/ChatView';
+import { ActivityView } from './views/ActivityView';
 
-type View = 'overview' | 'catalog' | 'voice' | 'music' | 'chat' | 'planner' | 'monitor' | 'help';
+type View = 'overview' | 'catalog' | 'voice' | 'music' | 'chat' | 'planner' | 'monitor' | 'help' | 'activity';
 
 const navItems: { key: View; label: string }[] = [
   { key: 'overview', label: 'Overview' },
@@ -25,6 +27,7 @@ const navItems: { key: View; label: string }[] = [
   { key: 'chat', label: 'Chat' },
   { key: 'planner', label: 'Planner' },
   { key: 'monitor', label: 'Monitor' },
+  { key: 'activity', label: 'Activity' },
   { key: 'help', label: 'Help' },
 ];
 
@@ -35,6 +38,7 @@ function AppContent() {
   const [manualMode, setManualMode] = useState(false);
   const { status, connectionState } = useWebSocket('/ws');
   const { addToast } = useToast();
+  const { theme, toggle } = useTheme();
 
   const refreshModels = useCallback(async () => {
     try {
@@ -72,13 +76,13 @@ function AppContent() {
   const runningCount = models.filter((m) => m.status === 'running').length;
 
   return (
-    <div className="flex h-screen flex-col">
+    <div className="flex h-screen flex-col bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-gray-100">
       {/* Header */}
-      <header className="flex items-center justify-between border-b border-gray-800 bg-gray-900 px-6 py-3">
+      <header className="flex items-center justify-between border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 px-6 py-3">
         <div className="flex items-center gap-6">
           <h1 className="text-lg font-bold tracking-tight">
             Stack
-            <span className="ml-2 text-xs font-normal text-gray-500">Model Control Plane</span>
+            <span className="ml-2 text-xs font-normal text-gray-500 dark:text-gray-500">Model Control Plane</span>
           </h1>
           <nav className="flex gap-1">
             {navItems.map((item) => (
@@ -87,8 +91,8 @@ function AppContent() {
                 onClick={() => { setView(item.key); setSelectedModel(null); }}
                 className={`rounded px-3 py-1.5 text-sm transition-colors ${
                   view === item.key
-                    ? 'bg-gray-700 text-white'
-                    : 'text-gray-400 hover:text-gray-200'
+                    ? 'bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-white'
+                    : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'
                 }`}
               >
                 {item.label}
@@ -96,31 +100,38 @@ function AppContent() {
             ))}
           </nav>
         </div>
-        <div className="flex items-center gap-4 text-xs text-gray-500">
+        <div className="flex items-center gap-4 text-xs text-gray-500 dark:text-gray-500">
           {status && (
             <span>
               {status.memory.available_gb.toFixed(0)} GB free
             </span>
           )}
           <span>
-            <span className={runningCount > 0 ? 'text-emerald-400' : 'text-gray-600'}>
+            <span className={runningCount > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-gray-400 dark:text-gray-600'}>
               {runningCount} running
             </span>
           </span>
           {(() => {
             const dotStyles: Record<string, { color: string; title: string }> = {
-              connected: { color: 'bg-emerald-400', title: 'Connected' },
-              connecting: { color: 'bg-amber-400 animate-pulse', title: 'Connecting...' },
+              connected: { color: 'bg-emerald-500 dark:bg-emerald-400', title: 'Connected' },
+              connecting: { color: 'bg-amber-500 dark:bg-amber-400 animate-pulse', title: 'Connecting...' },
               disconnected: { color: 'bg-red-500', title: 'Disconnected' },
             };
             const style = dotStyles[connectionState] ?? dotStyles.disconnected;
             return <div className={`h-2 w-2 rounded-full ${style.color}`} title={style.title} />;
           })()}
+          <button
+            onClick={toggle}
+            className="ml-2 rounded px-2 py-1 text-sm text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
+            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+          >
+            {theme === 'dark' ? '☀' : '☾'}
+          </button>
         </div>
       </header>
 
       {/* Content */}
-      <main className="flex-1 overflow-auto p-6">
+      <main className="flex-1 overflow-auto p-6 bg-gray-50 dark:bg-gray-900">
         {selectedModel ? (
           <ErrorBoundary>
             <ModelDetail
@@ -178,6 +189,10 @@ function AppContent() {
           <ErrorBoundary>
             <HelpHub />
           </ErrorBoundary>
+        ) : view === 'activity' ? (
+          <ErrorBoundary>
+            <ActivityView />
+          </ErrorBoundary>
         ) : (
           <ErrorBoundary>
             <SystemMonitor status={status} />
@@ -198,8 +213,10 @@ function AppContent() {
 
 export default function App() {
   return (
-    <ToastProvider>
-      <AppContent />
-    </ToastProvider>
+    <ThemeProvider>
+      <ToastProvider>
+        <AppContent />
+      </ToastProvider>
+    </ThemeProvider>
   );
 }

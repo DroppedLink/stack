@@ -279,6 +279,14 @@ class Supervisor:
 
         if self._db:
             await self._db.update_status(model_id, ModelStatus.AVAILABLE)
+            await self._db.log_activity(
+                "service",
+                f"{model_id} crashed",
+                description=f"Exited with code {exit_code}",
+                service_id=model_id,
+                status="error",
+                metadata={"exit_code": exit_code},
+            )
 
         self.processes.pop(model_id, None)
         self._write_state()
@@ -374,6 +382,15 @@ class Supervisor:
         )
 
         self._write_state()
+        if self._db:
+            await self._db.log_activity(
+                "service",
+                f"{model.id} started",
+                description=f"Model launched on port {port}",
+                service_id=model.id,
+                status="success",
+                metadata={"port": port},
+            )
         return info
 
     async def start_service(
@@ -419,6 +436,15 @@ class Supervisor:
         )
 
         self._write_state()
+        if self._db:
+            await self._db.log_activity(
+                "service",
+                f"{service.name or service.id} service started",
+                description=f"Runner: {service.runner}, Port: {port}",
+                service_id=service.id,
+                status="success",
+                metadata={"port": port, "runner": service.runner},
+            )
         return info
 
     async def _read_stream(self, stream, buffer, model_id):
@@ -487,6 +513,14 @@ class Supervisor:
 
         del self.processes[model_id]
         self._write_state()
+        if self._db:
+            await self._db.log_activity(
+                "service",
+                f"{model_id} stopped",
+                description="Service stopped by user",
+                service_id=model_id,
+                status="info",
+            )
         return True
 
     async def drain(self, timeout: float = 30.0):

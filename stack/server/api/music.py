@@ -12,6 +12,8 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import FileResponse, StreamingResponse
 
 from stack.config import StackConfig
+from stack.core.arbiter import Arbiter
+from stack.core.autostart import ensure_service_running
 from stack.core.request_context import request_id
 from stack.core.supervisor import Supervisor
 from stack.database import Database
@@ -35,6 +37,7 @@ router = APIRouter()
 _supervisor: Supervisor | None = None
 _config: StackConfig | None = None
 _db: Database | None = None
+_arbiter: Arbiter | None = None
 
 _running_generations: set[asyncio.Task] = set()
 _MAX_CONCURRENT_GENERATIONS = 2
@@ -115,11 +118,12 @@ When ready, output a tagged JSON block:
 - You can use "lora_name" to apply a style model (LoRA adapter) for specific musical styles. Set it to the LoRA name and optionally adjust "lora_strength" (0.0-1.0, default 1.0). When suggesting a LoRA, explain what style it adds."""
 
 
-def init_music(supervisor: Supervisor, config: StackConfig, db: Database):
-    global _supervisor, _config, _db
+def init_music(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):
+    global _supervisor, _config, _db, _arbiter
     _supervisor = supervisor
     _config = config
     _db = db
+    _arbiter = arbiter
 
 
 # --- LoRA Models ---
@@ -208,14 +212,27 @@ async def delete_preset(preset_id: str):
 async def generate_music(data: MusicGenerateRequest):
     config = data.config
 
-    try:
-        endpoint = _get_service_endpoint("ace-step")
-    except Exception:
-        endpoint = None
+    # Auto-start ACE-Step if needed
+    success, was_running, err = await ensure_service_running(
+        "ace-step", _supervisor, _db, _config, _arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
+
+    endpoint = _get_service_endpoint("ace-step")
     if not endpoint:
-        raise HTTPException(409, "ACE-Step service is not running. Start it first.")
+        raise HTTPException(503, "ACE-Step service failed to start")
 
     generation = await _db.save_music_generation(config)
+
+    await _db.log_activity(
+        "generation",
+        f"Music generation started: {config.title or 'Untitled'}",
+        description=f"Genre: {config.genre or 'N/A'}, Duration: {config.duration}s",
+        service_id="ace-step",
+        status="info",
+        metadata={"gen_id": generation.id, "genre": config.genre, "duration": config.duration},
+    )
 
     gen_dir = Path("generations")
     gen_dir.mkdir(exist_ok=True)
@@ -232,7 +249,10 @@ async def generate_music(data: MusicGenerateRequest):
     _running_generations.add(task)
     task.add_done_callback(_running_generations.discard)
 
-    return {"status": "started", "id": generation.id}
+    result: dict = {"status": "started", "id": generation.id}
+    if not was_running:
+        result["auto_started"] = "ace-step"
+    return result
 
 
 @router.get("/music/generate/{gen_id}")
@@ -287,9 +307,25 @@ async def _run_generation(
     except asyncio.TimeoutError:
         logger.error("Music generation timed out for %s", gen_id)
         await _db.update_music_generation_status(gen_id, "failed")
+        await _db.log_activity(
+            "generation",
+            "Music generation timed out",
+            description=f"Generation {gen_id} exceeded 600s timeout",
+            service_id="ace-step",
+            status="error",
+            metadata={"gen_id": gen_id},
+        )
     except Exception as e:
         logger.error("Music generation failed for %s: %s", gen_id, e)
         await _db.update_music_generation_status(gen_id, "failed")
+        await _db.log_activity(
+            "generation",
+            "Music generation failed",
+            description=str(e)[:200],
+            service_id="ace-step",
+            status="error",
+            metadata={"gen_id": gen_id},
+        )
 
 
 async def _run_generation_inner(gen_id: str, config: MusicConfig, gen_dir: Path, acestep_base: str):
@@ -362,6 +398,14 @@ async def _run_generation_inner(gen_id: str, config: MusicConfig, gen_dir: Path,
             output_path = gen_dir / f"{gen_id}.mp3"
             shutil.copy2(str(src_path), output_path)
             await _db.update_music_generation_status(gen_id, "completed", str(output_path))
+            await _db.log_activity(
+                "generation",
+                f"Music generation completed: {config.title or 'Untitled'}",
+                description=f"Genre: {config.genre or 'N/A'}, Duration: {config.duration}s",
+                service_id="ace-step",
+                status="success",
+                metadata={"gen_id": gen_id, "genre": config.genre, "output": str(output_path)},
+            )
 
     except Exception as e:
         logger.error("Music generation failed for %s: %s", gen_id, e)

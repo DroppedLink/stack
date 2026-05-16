@@ -235,6 +235,17 @@ class ServiceHealthCheck(BaseModel):
     error: str | None = None
 
 
+class ActivityEntry(BaseModel):
+    id: str
+    timestamp: str
+    type: str
+    title: str
+    description: str | None
+    service_id: str | None
+    status: str
+    metadata: dict | None
+
+
 class SystemHealthResponse(BaseModel):
     status: str  # "healthy" | "degraded" | "unhealthy"
     services: list[ServiceHealthCheck]

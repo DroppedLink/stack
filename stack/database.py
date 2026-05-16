@@ -108,6 +108,19 @@ CREATE TABLE IF NOT EXISTS music_history (
 )
 """
 
+CREATE_ACTIVITY_LOG = """
+CREATE TABLE IF NOT EXISTS activity_log (
+    id TEXT PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    service_id TEXT,
+    status TEXT DEFAULT 'info',
+    metadata TEXT
+)
+"""
+
 
 class Database:
     def __init__(self, db_path: str = "stack.db"):
@@ -125,6 +138,7 @@ class Database:
             await self._conn.execute(CREATE_AMBIENT_TRACKS)
             await self._conn.execute(CREATE_MUSIC_PRESETS)
             await self._conn.execute(CREATE_MUSIC_HISTORY)
+            await self._conn.execute(CREATE_ACTIVITY_LOG)
             # Migrate music_history: add columns added after initial schema
             for col, ddl in [
                 ("caption", "TEXT DEFAULT ''"),
@@ -654,3 +668,71 @@ class Database:
             starred=bool(row["starred"]),
             tags=json.loads(row["tags"]) if row["tags"] else [],
         )
+
+    # --- Activity Log ---
+
+    async def log_activity(
+        self,
+        activity_type: str,
+        title: str,
+        description: str | None = None,
+        service_id: str | None = None,
+        status: str = "info",
+        metadata: dict | None = None,
+    ):
+        activity_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        await self._conn.execute(
+            """INSERT INTO activity_log (id, timestamp, type, title, description, service_id, status, metadata)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                activity_id,
+                now,
+                activity_type,
+                title,
+                description,
+                service_id,
+                status,
+                json.dumps(metadata) if metadata else None,
+            ),
+        )
+        await self._conn.commit()
+
+    async def get_activities(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        activity_type: str | None = None,
+    ) -> list[dict]:
+        if activity_type:
+            cursor = await self._conn.execute(
+                "SELECT * FROM activity_log WHERE type = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+                (activity_type, limit, offset),
+            )
+        else:
+            cursor = await self._conn.execute(
+                "SELECT * FROM activity_log ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            )
+        rows = await cursor.fetchall()
+        return [
+            {
+                "id": row["id"],
+                "timestamp": row["timestamp"],
+                "type": row["type"],
+                "title": row["title"],
+                "description": row["description"],
+                "service_id": row["service_id"],
+                "status": row["status"],
+                "metadata": json.loads(row["metadata"]) if row["metadata"] else None,
+            }
+            for row in rows
+        ]
+
+    async def cleanup_old_activities(self, max_age_days: int = 30):
+        from datetime import timedelta
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
+        await self._conn.execute(
+            "DELETE FROM activity_log WHERE timestamp < ?", (cutoff,)
+        )
+        await self._conn.commit()

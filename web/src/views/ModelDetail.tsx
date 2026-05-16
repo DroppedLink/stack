@@ -10,9 +10,9 @@ const statusLabel: Record<string, string> = {
 };
 
 const statusColor: Record<string, string> = {
-  running: 'text-emerald-400',
-  loading: 'text-amber-400',
-  error: 'text-red-400',
+  running: 'text-emerald-600 dark:text-emerald-400',
+  loading: 'text-amber-600 dark:text-amber-400',
+  error: 'text-red-600 dark:text-red-400',
   available: 'text-gray-400',
 };
 
@@ -120,7 +120,7 @@ export function ModelDetail({
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <button onClick={onBack} className="text-gray-500 hover:text-gray-300 transition-colors">
+          <button onClick={onBack} className="text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 transition-colors">
             &larr; Back
           </button>
           <h2 className="text-xl font-semibold">{model.name}</h2>
@@ -131,7 +131,7 @@ export function ModelDetail({
         <div className="flex gap-2">
           {!isRunning && !isLoading && (
             <>
-              <button onClick={handleEvaluate} className="rounded px-3 py-1.5 text-sm bg-gray-800 border border-gray-700 hover:border-gray-600 transition-colors">
+              <button onClick={handleEvaluate} className="rounded px-3 py-1.5 text-sm bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600 transition-colors">
                 Evaluate
               </button>
               <button onClick={handleStart} className="rounded px-3 py-1.5 text-sm bg-blue-600 hover:bg-blue-500 transition-colors">
@@ -141,7 +141,7 @@ export function ModelDetail({
           )}
           {isRunning && (
             <>
-              <button onClick={handleRestart} className="rounded px-3 py-1.5 text-sm bg-gray-800 border border-gray-700 hover:border-gray-600 transition-colors">
+              <button onClick={handleRestart} className="rounded px-3 py-1.5 text-sm bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600 transition-colors">
                 Restart
               </button>
               <button onClick={handleStop} className="rounded px-3 py-1.5 text-sm bg-red-600/80 hover:bg-red-500 transition-colors">
@@ -165,19 +165,19 @@ export function ModelDetail({
         {isRunning && model.endpoint && <DetailRow label="Endpoint" value={model.endpoint} monospace />}
         <DetailRow label="Path" value={model.path} monospace />
         <div className="col-span-2">
-          <span className="text-xs text-gray-500 uppercase tracking-wide">Capabilities</span>
+          <span className="text-xs text-gray-400 dark:text-gray-500 uppercase tracking-wide">Capabilities</span>
           <div className="mt-1 flex flex-wrap gap-1">
             {model.capabilities.map((c) => (
-              <span key={c} className="rounded bg-gray-800 px-2 py-0.5 text-xs text-gray-300">{c}</span>
+              <span key={c} className="rounded bg-gray-100 dark:bg-gray-800 px-2 py-0.5 text-xs text-gray-700 dark:text-gray-300">{c}</span>
             ))}
-            {model.capabilities.length === 0 && <span className="text-sm text-gray-500">None listed</span>}
+            {model.capabilities.length === 0 && <span className="text-sm text-gray-400 dark:text-gray-500">None listed</span>}
           </div>
         </div>
       </div>
 
       {/* vLLM Live Stats */}
       {isRunning && isLlm && (
-        <div className="rounded-lg border border-gray-800 bg-gray-900 p-4">
+        <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4">
           <h3 className="mb-3 text-sm font-medium text-gray-400 uppercase tracking-wide">vLLM Live Stats</h3>
           {vllmStats ? (
             <div className="space-y-4">
@@ -210,14 +210,14 @@ export function ModelDetail({
               </div>
             </div>
           ) : (
-            <p className="text-sm text-gray-500">Waiting for vLLM metrics...</p>
+            <p className="text-sm text-gray-400 dark:text-gray-500">Waiting for vLLM metrics...</p>
           )}
         </div>
       )}
 
       {/* Request Log */}
       {isRunning && isLlm && (
-        <div className="rounded-lg border border-gray-800 bg-gray-900 p-4">
+        <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4">
           <h3 className="mb-3 text-sm font-medium text-gray-400 uppercase tracking-wide">
             Request Log
             {requestLog.length > 0 && (
@@ -225,12 +225,12 @@ export function ModelDetail({
             )}
           </h3>
           {requestLog.length === 0 ? (
-            <p className="text-sm text-gray-500">No requests recorded yet.</p>
+            <p className="text-sm text-gray-400 dark:text-gray-500">No requests recorded yet.</p>
           ) : (
             <div className="max-h-96 overflow-y-auto">
               <table className="w-full text-xs">
                 <thead className="sticky top-0 bg-gray-900">
-                  <tr className="border-b border-gray-800 text-left text-gray-500">
+                  <tr className="border-b border-gray-200 dark:border-gray-800 text-left text-gray-400 dark:text-gray-500">
                     <th className="pb-2 pr-3 font-medium">Time</th>
                     <th className="pb-2 pr-3 font-medium">Mode</th>
                     <th className="pb-2 pr-3 font-medium">Prompt</th>
@@ -242,7 +242,7 @@ export function ModelDetail({
                 </thead>
                 <tbody>
                   {requestLog.map((entry, i) => (
-                    <tr key={i} className="border-b border-gray-800/50">
+                    <tr key={i} className="border-b border-gray-100 dark:border-gray-800/50">
                       <td className="py-1.5 pr-3 text-gray-400 whitespace-nowrap">
                         {new Date(entry.timestamp * 1000).toLocaleTimeString()}
                       </td>
@@ -281,7 +281,7 @@ export function ModelDetail({
 function DetailRow({ label, value, monospace }: { label: string; value: string; monospace?: boolean }) {
   return (
     <div>
-      <span className="text-xs text-gray-500 uppercase tracking-wide">{label}</span>
+      <span className="text-xs text-gray-400 dark:text-gray-500 uppercase tracking-wide">{label}</span>
       <div className={`mt-0.5 text-sm ${monospace ? 'font-mono text-gray-400' : ''}`}>{value}</div>
     </div>
   );
@@ -289,7 +289,7 @@ function DetailRow({ label, value, monospace }: { label: string; value: string; 
 
 function StatCard({ label, value, color }: { label: string; value: string; color?: string }) {
   return (
-    <div className="rounded bg-gray-800/50 px-3 py-2">
+    <div className="rounded bg-gray-100 dark:bg-gray-800/50 px-3 py-2">
       <div className="text-[10px] text-gray-500 uppercase tracking-wide">{label}</div>
       <div className={`mt-0.5 text-lg font-semibold ${color || 'text-gray-200'}`}>{value}</div>
     </div>

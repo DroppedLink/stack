@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
 from stack.config import StackConfig
@@ -13,6 +13,7 @@ from stack.core.registry import Registry
 from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.models import (
+    ActivityEntry,
     EvaluateRequest,
     EvaluateResponse,
     ExecuteRequest,
@@ -243,6 +244,15 @@ async def start_model(model_id: str):
     _arbiter.reserve(model_id, model.estimated_vram, model.priority)
     await _db.update_status(model_id, ModelStatus.LOADING)
 
+    await _db.log_activity(
+        "system",
+        f"Model start requested: {model.name}",
+        description=f"Estimated VRAM: {model.estimated_vram / (1024**3):.1f} GB",
+        service_id=model_id,
+        status="info",
+        metadata={"model_id": model_id},
+    )
+
     try:
         svc = _get_builtin_service(model_id)
         if svc:
@@ -355,6 +365,14 @@ async def execute_plan(request: ExecuteRequest):
                 }
             )
 
+    await _db.log_activity(
+        "system",
+        "Plan executed",
+        description=f"{len(plan['actions'])} actions, {sum(1 for r in results if r.get('status') == 'error')} errors",
+        status="success" if all(r.get("status") != "error" for r in results) else "error",
+        metadata={"plan_id": request.plan_id, "results": results},
+    )
+
     return {"plan_id": request.plan_id, "results": results}
 
 
@@ -390,6 +408,16 @@ async def get_request_log(model_id: str):
 async def trigger_scan():
     discovered = await _registry.scan_all()
     return {"scanned": len(discovered), "models": [m.id for m in discovered]}
+
+
+@router.get("/system/activities", response_model=list[ActivityEntry])
+async def get_activities(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    type: str | None = Query(default=None),
+):
+    activities = await _db.get_activities(limit=limit, offset=offset, activity_type=type)
+    return [ActivityEntry(**a) for a in activities]
 
 
 @router.get("/docs")

@@ -97,7 +97,7 @@ export function HelpHub() {
         ))}
       </div>
 
-      <div className="rounded-lg border border-gray-800 bg-gray-900/50 p-4">
+      <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900/50 p-4">
         <h3 className="text-xs font-medium uppercase tracking-wider text-gray-500">Base URL</h3>
         <code className="mt-1 block text-sm text-blue-400">http://localhost:8080</code>
         <p className="mt-2 text-xs text-gray-500">

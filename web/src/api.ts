@@ -1,4 +1,4 @@
-import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel } from './types';
+import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry } from './types';
 
 const BASE = '/api/v1';
 
@@ -121,7 +121,7 @@ export const api = {
   deleteMusicPreset: (id: string) =>
     request<{ status: string }>(`/music/presets/${id}`, { method: 'DELETE' }),
   generateMusic: (config: MusicConfig) =>
-    request<{ status: string; id: string }>('/music/generate', {
+    request<{ status: string; id: string; auto_started?: string }>('/music/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ config }),
@@ -150,4 +150,10 @@ export const api = {
     request<{ status: string; sample: MusicSample }>('/music/samples', { method: 'POST', body: data }),
   deleteMusicSample: (id: string) =>
     request<{ status: string }>(`/music/samples/${id}`, { method: 'DELETE' }),
+
+  // Activity Timeline
+  getActivities: (params?: { limit?: number; offset?: number; type?: string }) =>
+    request<ActivityEntry[]>(`/system/activities${params ? '?' + new URLSearchParams(
+      Object.entries(params).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)])
+    ).toString() : ''}`),
 };

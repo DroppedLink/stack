@@ -14,7 +14,7 @@ export function SystemMonitor({ status }: { status: SystemStatus | null }) {
   return (
     <div className="space-y-6">
       {/* Memory breakdown */}
-      <div className="rounded-lg border border-gray-800 bg-gray-900 p-4">
+      <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4">
         <h3 className="mb-3 text-sm font-medium text-gray-400 uppercase tracking-wide">Memory (/proc/meminfo)</h3>
         <div className="grid grid-cols-2 gap-4">
           <Metric label="Total" value={formatBytes(memory.total_gb)} />
@@ -29,7 +29,7 @@ export function SystemMonitor({ status }: { status: SystemStatus | null }) {
         </div>
         {/* Memory bar */}
         <div className="mt-4">
-          <div className="h-4 w-full overflow-hidden rounded bg-gray-800">
+          <div className="h-4 w-full overflow-hidden rounded bg-gray-200 dark:bg-gray-800">
             <div className="flex h-full">
               <div
                 className="bg-blue-600"
@@ -37,7 +37,7 @@ export function SystemMonitor({ status }: { status: SystemStatus | null }) {
                 title={`Models: ${formatBytes(memory.used_by_models_gb)}`}
               />
               <div
-                className="bg-gray-600"
+                className="bg-gray-400 dark:bg-gray-600"
                 style={{ width: `${(memory.system_reserved_gb / memory.total_gb) * 100}%` }}
                 title={`Reserved: ${formatBytes(memory.system_reserved_gb)}`}
               />
@@ -51,7 +51,7 @@ export function SystemMonitor({ status }: { status: SystemStatus | null }) {
       </div>
 
       {/* Hardware info */}
-      <div className="rounded-lg border border-gray-800 bg-gray-900 p-4">
+      <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4">
         <h3 className="mb-3 text-sm font-medium text-gray-400 uppercase tracking-wide">Hardware</h3>
         <div className="grid grid-cols-2 gap-4">
           <Metric label="GPU" value={hardware.gpu} />
@@ -63,7 +63,7 @@ export function SystemMonitor({ status }: { status: SystemStatus | null }) {
       </div>
 
       {/* Active capabilities */}
-      <div className="rounded-lg border border-gray-800 bg-gray-900 p-4">
+      <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4">
         <h3 className="mb-3 text-sm font-medium text-gray-400 uppercase tracking-wide">Active Capabilities</h3>
         <div className="flex flex-wrap gap-2">
           {Object.entries(status.capabilities).map(([key, enabled]) => (
