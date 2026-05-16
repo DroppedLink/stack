@@ -1,0 +1,214 @@
+import { useState, useRef, useEffect, useCallback } from 'react';
+import { api } from '../api';
+import { useToast } from '../components/Toast';
+
+interface VoiceMessage {
+  role: 'user' | 'assistant';
+  text: string;
+  audioUrl?: string;
+}
+
+export function VoiceChatView() {
+  const [recording, setRecording] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [messages, setMessages] = useState<VoiceMessage[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [playingIdx, setPlayingIdx] = useState<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const { addToast } = useToast();
+
+  const scrollToBottom = useCallback(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, []);
+
+  useEffect(() => { scrollToBottom(); }, [messages, scrollToBottom]);
+
+  function playAudio(url: string, idx: number) {
+    if (audioRef.current) { audioRef.current.pause(); audioRef.current = null; }
+    const a = new Audio(url);
+    audioRef.current = a;
+    setPlayingIdx(idx);
+    a.onended = () => setPlayingIdx(null);
+    a.play().catch(() => setPlayingIdx(null));
+  }
+
+  async function startRecording() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm';
+      const recorder = new MediaRecorder(stream, { mimeType });
+      chunksRef.current = [];
+      recorder.ondataavailable = (e) => chunksRef.current.push(e.data);
+      recorder.start();
+      mediaRecorderRef.current = recorder;
+      setRecording(true);
+      setError(null);
+    } catch (e: any) {
+      addToast(e.name === 'NotAllowedError' ? 'Microphone permission denied' : 'Could not access microphone', 'error');
+    }
+  }
+
+  function stopRecording(): Promise<Blob> {
+    return new Promise((resolve) => {
+      const recorder = mediaRecorderRef.current!;
+      recorder.onstop = () => {
+        const blob = new Blob(chunksRef.current, { type: recorder.mimeType });
+        recorder.stream.getTracks().forEach((t) => t.stop());
+        setRecording(false);
+        resolve(blob);
+      };
+      recorder.stop();
+    });
+  }
+
+  async function handleConversation(audioBlob: Blob) {
+    setProcessing(true);
+    setError(null);
+    const formData = new FormData();
+    formData.append('audio', audioBlob, 'recording.webm');
+    const history = messages.map((m) => ({ role: m.role, content: m.text }));
+    formData.append('history', JSON.stringify(history));
+
+    try {
+      const result = await api.voiceConversation(formData);
+      const audioBytes = atob(result.audio_base64);
+      const audioArray = new Uint8Array(audioBytes.length);
+      for (let i = 0; i < audioBytes.length; i++) audioArray[i] = audioBytes.charCodeAt(i);
+      const respBlob = new Blob([audioArray], { type: `audio/${result.audio_format || 'wav'}` });
+      const audioUrl = URL.createObjectURL(respBlob);
+
+      setMessages((prev) => [
+        ...prev,
+        { role: 'user', text: result.transcription },
+        { role: 'assistant', text: result.response, audioUrl },
+      ]);
+      // Auto-play assistant response
+      playAudio(audioUrl, messages.length + 1);
+    } catch (e: any) {
+      const msg = e?.detail?.message || e?.message || 'Voice conversation failed';
+      setError(msg);
+      addToast(msg, 'error');
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  // Push-to-talk handlers
+  async function handlePointerDown() {
+    if (processing || recording) return;
+    await startRecording();
+  }
+
+  async function handlePointerUp() {
+    if (!recording) return;
+    const blob = await stopRecording();
+    if (blob.size < 100) return; // ignore tiny/empty recordings
+    await handleConversation(blob);
+  }
+
+  function clearConversation() {
+    messages.forEach((m) => { if (m.audioUrl) URL.revokeObjectURL(m.audioUrl); });
+    setMessages([]);
+    setError(null);
+  }
+
+  const statusText = recording ? 'Listening...' : processing ? 'Thinking...' : 'Tap and hold to talk';
+  const statusColor = recording ? 'text-red-500' : processing ? 'text-amber-500' : 'text-gray-400 dark:text-gray-500';
+
+  return (
+    <div className="flex h-full flex-col">
+      {/* Top bar */}
+      <div className="flex items-center justify-between border-b border-gray-200 dark:border-gray-800 px-4 py-2">
+        <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-300">Voice Chat</h2>
+        <div className="flex items-center gap-3">
+          <span className={`text-xs font-medium ${statusColor}`}>{statusText}</span>
+          {messages.length > 0 && (
+            <button onClick={clearConversation} className="rounded px-2 py-1 text-[11px] text-gray-500 dark:text-gray-400 hover:text-red-500 dark:hover:text-red-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">Clear</button>
+          )}
+        </div>
+      </div>
+
+      {/* Messages */}
+      <div className="flex-1 overflow-y-auto px-4 py-4">
+        {messages.length === 0 && (
+          <div className="flex h-full items-center justify-center">
+            <p className="text-sm text-gray-400 dark:text-gray-600">Hold the button below to start a voice conversation</p>
+          </div>
+        )}
+        <div className="mx-auto max-w-2xl space-y-3">
+          {messages.map((msg, i) => (
+            <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+              <div className={`flex items-end gap-2 max-w-[80%] ${msg.role === 'user' ? 'flex-row-reverse' : ''}`}>
+                <div className={`rounded-lg px-4 py-2.5 text-sm leading-relaxed ${
+                  msg.role === 'user'
+                    ? 'bg-blue-600 dark:bg-blue-700 text-white'
+                    : 'bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300'
+                }`}>
+                  {msg.text}
+                </div>
+                {msg.audioUrl && (
+                  <button
+                    onClick={() => playAudio(msg.audioUrl!, i)}
+                    className={`shrink-0 flex items-center justify-center w-7 h-7 rounded-full transition-colors ${
+                      playingIdx === i
+                        ? 'bg-blue-500 text-white'
+                        : 'bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-300 dark:hover:bg-gray-600'
+                    }`}
+                    title={playingIdx === i ? 'Playing...' : 'Play audio'}
+                  >
+                    <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 16 16"><path d="M4 2.5v11l10-5.5z"/></svg>
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+          {processing && (
+            <div className="flex justify-start">
+              <div className="flex items-center gap-2 rounded-lg bg-gray-100 dark:bg-gray-800 px-4 py-3">
+                <div className="flex gap-1">
+                  <span className="w-2 h-2 bg-gray-400 dark:bg-gray-500 rounded-full animate-bounce [animation-delay:0ms]" />
+                  <span className="w-2 h-2 bg-gray-400 dark:bg-gray-500 rounded-full animate-bounce [animation-delay:150ms]" />
+                  <span className="w-2 h-2 bg-gray-400 dark:bg-gray-500 rounded-full animate-bounce [animation-delay:300ms]" />
+                </div>
+                <span className="text-xs text-gray-500 dark:text-gray-400">Processing...</span>
+              </div>
+            </div>
+          )}
+          <div ref={bottomRef} />
+        </div>
+      </div>
+
+      {/* Error */}
+      {error && (
+        <div className="border-t border-gray-200 dark:border-gray-800 bg-red-50 dark:bg-gray-900/50 px-4 py-2">
+          <p className="text-xs text-red-600 dark:text-red-400">{error}</p>
+        </div>
+      )}
+
+      {/* Push-to-talk button */}
+      <div className="flex flex-col items-center gap-2 border-t border-gray-200 dark:border-gray-800 py-5">
+        <button
+          onPointerDown={handlePointerDown}
+          onPointerUp={handlePointerUp}
+          onPointerLeave={() => { if (recording) stopRecording(); }}
+          disabled={processing}
+          className={`flex items-center justify-center rounded-full transition-all select-none touch-none ${
+            recording
+              ? 'w-20 h-20 bg-red-600 shadow-lg shadow-red-500/40 animate-pulse'
+              : processing
+                ? 'w-20 h-20 bg-gray-300 dark:bg-gray-700 cursor-not-allowed'
+                : 'w-20 h-20 bg-blue-600 hover:bg-blue-700 active:bg-red-600 shadow-lg hover:shadow-xl'
+          }`}
+        >
+          <svg className={`w-8 h-8 text-white ${recording ? 'animate-pulse' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-14 0m7 7v4m-4 0h8M12 1a3 3 0 00-3 3v7a3 3 0 006 0V4a3 3 0 00-3-3z" />
+          </svg>
+        </button>
+        <span className="text-[11px] text-gray-400 dark:text-gray-500">{statusText}</span>
+      </div>
+    </div>
+  );
+}

@@ -98,6 +98,13 @@ export interface GenerationRecord {
   tags: string[];
 }
 
+export interface VoiceConversationResponse {
+  transcription: string;
+  response: string;
+  audio_base64: string;
+  audio_format: string;
+}
+
 export interface PronunciationEntry {
   id: string;
   word: string;

@@ -15,11 +15,12 @@ import { MusicStudio } from './views/MusicStudio';
 import { MusicWizard } from './views/MusicWizard';
 import { HelpHub } from './views/HelpHub';
 import { ChatView } from './views/ChatView';
+import { VoiceChatView } from './views/VoiceChatView';
 import { ActivityView } from './views/ActivityView';
 import { TemplatesView } from './views/TemplatesView';
 import { SettingsView } from './views/SettingsView';
 
-type View = 'overview' | 'catalog' | 'voice' | 'music' | 'chat' | 'planner' | 'monitor' | 'help' | 'activity' | 'library' | 'settings';
+type View = 'overview' | 'catalog' | 'voice' | 'music' | 'chat' | 'voicechat' | 'planner' | 'monitor' | 'help' | 'activity' | 'library' | 'settings';
 
 const navItems: { key: View; label: string }[] = [
   { key: 'overview', label: 'Overview' },
@@ -27,6 +28,7 @@ const navItems: { key: View; label: string }[] = [
   { key: 'voice', label: 'Voice' },
   { key: 'music', label: 'Music' },
   { key: 'chat', label: 'Chat' },
+  { key: 'voicechat', label: 'Voice Chat' },
   { key: 'planner', label: 'Planner' },
   { key: 'monitor', label: 'Monitor' },
   { key: 'activity', label: 'Activity' },
@@ -46,8 +48,8 @@ function AppContent() {
   const { addToast } = useToast();
   const { theme, toggle } = useTheme();
 
-  const viewKeys: Record<string, View> = { '1': 'overview', '2': 'catalog', '3': 'chat', '4': 'voice', '5': 'music', '6': 'activity', '7': 'planner', '8': 'monitor', '9': 'help', '0': 'library', 's': 'settings' };
-  const keyLabels: Record<View, string> = { overview: '1', catalog: '2', chat: '3', voice: '4', music: '5', activity: '6', planner: '7', monitor: '8', library: '0', settings: 's', help: '9' };
+  const viewKeys: Record<string, View> = { '1': 'overview', '2': 'catalog', '3': 'chat', '4': 'voice', '5': 'music', '6': 'activity', '7': 'planner', '8': 'monitor', '9': 'help', '0': 'library', 'v': 'voicechat', 's': 'settings' };
+  const keyLabels: Record<View, string> = { overview: '1', catalog: '2', chat: '3', voice: '4', music: '5', activity: '6', planner: '7', monitor: '8', library: '0', voicechat: 'v', settings: 's', help: '9' };
 
   const shortcuts = useCallback(() => ({
     ...Object.fromEntries(Object.entries(viewKeys).map(([k, v]) => [k, () => { setView(v); setSelectedModel(null); setManualMode(false); }])),
@@ -209,6 +211,10 @@ function AppContent() {
               applyTemplate={view === 'chat' ? applyTemplate : null}
               onTemplateApplied={() => setApplyTemplate(null)}
             />
+          </ErrorBoundary>
+        ) : view === 'voicechat' ? (
+          <ErrorBoundary>
+            <VoiceChatView />
           </ErrorBoundary>
         ) : view === 'planner' ? (
           <ErrorBoundary>

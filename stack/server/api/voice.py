@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import json
+import logging
 import struct
 import uuid
 from pathlib import Path
@@ -31,6 +33,8 @@ _supervisor: Supervisor | None = None
 _config: StackConfig | None = None
 _db: Database | None = None
 _arbiter: Arbiter | None = None
+
+_logger = logging.getLogger("stack.voice")
 
 
 def init_voice(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):
@@ -96,6 +100,240 @@ async def transcribe_audio(
             metadata={"language": language},
         )
         return result
+
+
+# --- Voice Conversation Pipeline ---
+
+
+_DEFAULT_SYSTEM_PROMPT = (
+    "You are a helpful assistant. Keep responses concise and conversational "
+    "since they will be spoken aloud."
+)
+
+_LLM_PROXY_URL = "http://127.0.0.1:8000"
+
+
+@router.post("/voice/conversation")
+async def voice_conversation(
+    audio: UploadFile = File(...),
+    voice: UploadFile | None = File(default=None),
+    system_prompt: str = Form(default=_DEFAULT_SYSTEM_PROMPT),
+    history: str = Form(default=""),
+):
+    """Voice-to-voice pipeline: audio in -> STT -> LLM -> TTS -> audio out.
+
+    Accepts a multipart form with the user's spoken audio, an optional voice
+    reference for TTS cloning, a system prompt, and conversation history.
+    Returns the transcription, LLM text response, and synthesized audio as
+    base64.
+    """
+    conversation_id = uuid.uuid4().hex[:12]
+    start_time = asyncio.get_event_loop().time()
+
+    # ── Step 1: STT ───────────────────────────────────────────────
+    stt_ok, _, stt_err = await ensure_service_running(
+        "whisper-stt", _supervisor, _db, _config, _arbiter,
+    )
+    if not stt_ok:
+        raise HTTPException(503, f"STT service unavailable: {stt_err}")
+
+    stt_endpoint = _get_service_endpoint("whisper-stt")
+    if not stt_endpoint:
+        raise HTTPException(503, "Whisper STT service failed to start")
+
+    audio_bytes = await audio.read()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            stt_resp = await client.post(
+                f"{stt_endpoint}/v1/audio/transcriptions",
+                files={"file": (audio.filename or "audio.webm", audio_bytes, audio.content_type or "audio/webm")},
+            )
+            stt_resp.raise_for_status()
+            stt_result = stt_resp.json()
+    except httpx.TimeoutException:
+        await _log_conversation(conversation_id, "stt_timeout", start_time)
+        raise HTTPException(504, "Speech transcription timed out")
+    except httpx.HTTPStatusError as exc:
+        await _log_conversation(conversation_id, "stt_error", start_time, error=str(exc))
+        raise HTTPException(502, f"STT service error: {exc.response.text[:200]}")
+    except httpx.ConnectError:
+        await _log_conversation(conversation_id, "stt_unavailable", start_time)
+        raise HTTPException(502, "STT service connection refused")
+
+    transcription = stt_result.get("text", "").strip()
+    if not transcription:
+        await _log_conversation(conversation_id, "stt_empty", start_time)
+        raise HTTPException(400, "No speech detected in audio")
+
+    _logger.info("Conversation %s: transcribed '%s'", conversation_id, transcription[:80])
+
+    # ── Step 2: LLM ───────────────────────────────────────────────
+    messages = []
+    messages.append({"role": "system", "content": system_prompt})
+
+    if history:
+        try:
+            history_messages = json.loads(history)
+            if isinstance(history_messages, list):
+                messages.extend(history_messages)
+        except (json.JSONDecodeError, ValueError):
+            pass  # ignore malformed history
+
+    messages.append({"role": "user", "content": transcription})
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+            llm_resp = await client.post(
+                f"{_LLM_PROXY_URL}/v1/chat/completions",
+                json={
+                    "model": "default",
+                    "messages": messages,
+                    "max_tokens": 500,
+                    "stream": False,
+                },
+            )
+            llm_resp.raise_for_status()
+            llm_result = llm_resp.json()
+    except httpx.TimeoutException:
+        await _log_conversation(conversation_id, "llm_timeout", start_time, transcription=transcription)
+        raise HTTPException(504, "LLM response timed out")
+    except httpx.HTTPStatusError as exc:
+        await _log_conversation(conversation_id, "llm_error", start_time, transcription=transcription, error=str(exc))
+        raise HTTPException(502, f"LLM service error: {exc.response.text[:200]}")
+    except httpx.ConnectError:
+        await _log_conversation(conversation_id, "llm_unavailable", start_time, transcription=transcription)
+        raise HTTPException(502, "LLM proxy connection refused")
+
+    choices = llm_result.get("choices", [])
+    if not choices:
+        await _log_conversation(conversation_id, "llm_no_response", start_time, transcription=transcription)
+        raise HTTPException(502, "LLM returned no response")
+
+    llm_text = choices[0].get("message", {}).get("content", "").strip()
+    if not llm_text:
+        await _log_conversation(conversation_id, "llm_empty", start_time, transcription=transcription)
+        raise HTTPException(502, "LLM returned empty response")
+
+    _logger.info("Conversation %s: LLM responded '%s'", conversation_id, llm_text[:80])
+
+    # ── Step 3: TTS ───────────────────────────────────────────────
+    tts_ok, _, tts_err = await ensure_service_running(
+        "f5-tts", _supervisor, _db, _config, _arbiter,
+    )
+    if not tts_ok:
+        await _log_conversation(conversation_id, "tts_unavailable", start_time, transcription=transcription, llm_text=llm_text)
+        raise HTTPException(503, f"TTS service unavailable: {tts_err}")
+
+    tts_endpoint = _get_service_endpoint("f5-tts")
+    if not tts_endpoint:
+        await _log_conversation(conversation_id, "tts_failed_start", start_time, transcription=transcription, llm_text=llm_text)
+        raise HTTPException(503, "F5-TTS service failed to start")
+
+    tts_text = await _db.apply_pronunciations(llm_text)
+
+    voice_bytes = None
+    voice_filename = "ref.wav"
+    if voice:
+        voice_bytes = await voice.read()
+        voice_filename = voice.filename or "ref.wav"
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            files = {}
+            if voice_bytes:
+                files["ref_audio"] = (voice_filename, voice_bytes, "audio/wav")
+            data = {
+                "text": tts_text,
+                "ref_text": "",
+                "speed": "1.0",
+                "cfg_strength": "2.0",
+                "nfe_step": "32",
+                "sway_sampling_coef": "-1.0",
+                "remove_silence": "true",
+                "seed": "",
+                "cross_fade_duration": "0.15",
+            }
+            tts_resp = await client.post(
+                f"{tts_endpoint}/v1/audio/speech/upload",
+                data=data,
+                files=files if files else None,
+            )
+            tts_resp.raise_for_status()
+    except httpx.TimeoutException:
+        await _log_conversation(conversation_id, "tts_timeout", start_time, transcription=transcription, llm_text=llm_text)
+        raise HTTPException(504, "Speech synthesis timed out")
+    except httpx.HTTPStatusError as exc:
+        await _log_conversation(conversation_id, "tts_error", start_time, transcription=transcription, llm_text=llm_text, error=str(exc))
+        raise HTTPException(502, f"TTS service error: {exc.response.text[:200]}")
+    except httpx.ConnectError:
+        await _log_conversation(conversation_id, "tts_unavailable", start_time, transcription=transcription, llm_text=llm_text)
+        raise HTTPException(502, "TTS service connection refused")
+
+    audio_out = tts_resp.content
+    content_type = tts_resp.headers.get("content-type", "audio/wav")
+    audio_format = "wav"
+    if "mp3" in content_type:
+        audio_format = "mp3"
+    elif "ogg" in content_type:
+        audio_format = "ogg"
+
+    audio_b64 = base64.b64encode(audio_out).decode("ascii")
+
+    elapsed = round((asyncio.get_event_loop().time() - start_time) * 1000, 1)
+
+    await _log_conversation(
+        conversation_id, "success", start_time,
+        transcription=transcription,
+        llm_text=llm_text,
+        audio_size=len(audio_out),
+        total_ms=elapsed,
+    )
+
+    return {
+        "conversation_id": conversation_id,
+        "transcription": transcription,
+        "response": llm_text,
+        "audio_base64": audio_b64,
+        "audio_format": audio_format,
+        "elapsed_ms": elapsed,
+    }
+
+
+async def _log_conversation(
+    conv_id: str,
+    status: str,
+    start_time: float,
+    transcription: str = "",
+    llm_text: str = "",
+    audio_size: int = 0,
+    total_ms: float = 0.0,
+    error: str = "",
+):
+    """Log a voice conversation attempt to the activity feed."""
+    try:
+        elapsed = round((asyncio.get_event_loop().time() - start_time) * 1000, 1) if total_ms == 0.0 else total_ms
+        description = f"[{conv_id}] "
+        if status == "success":
+            description += f"'{transcription[:50]}' -> '{llm_text[:50]}' ({audio_size} bytes, {elapsed}ms)"
+        elif error:
+            description += f"failed at {status}: {error[:100]}"
+        else:
+            description += f"failed at {status} ({elapsed}ms)"
+
+        await _db.log_activity(
+            "voice",
+            "Voice conversation",
+            description=description,
+            service_id="voice-conversation",
+            status="success" if status == "success" else "error",
+            metadata={
+                "conversation_id": conv_id,
+                "step": status,
+                "elapsed_ms": elapsed,
+            },
+        )
+    except Exception:
+        _logger.debug("Failed to log conversation activity", exc_info=True)
 
 
 # --- TTS ---

@@ -86,6 +86,7 @@ export const api = {
   updateVoicePreset: (id: string, data: FormData) => request<{ status: string; preset: VoicePreset }>(`/voice/presets/${id}`, { method: 'PATCH', body: data }),
   transcribe: (data: FormData) => request<{ text: string }>('/voice/transcribe', { method: 'POST', body: data }),
   synthesize: (data: FormData) => requestBlob('/voice/synthesize', { method: 'POST', body: data }),
+  voiceConversation: (data: FormData) => request<{ transcription: string; response: string; audio_base64: string; audio_format: string }>('/voice/conversation', { method: 'POST', body: data }),
 
   // Generation History
   listHistory: (starred?: boolean) => request<GenerationRecord[]>(`/voice/history${starred ? '?starred=true' : ''}`),
