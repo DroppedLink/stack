@@ -1,4 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
+import { api } from '../api';
+import { useToast } from '../components/Toast';
 import { AudioTrimmer } from './AudioTrimmer';
 import { GenerationHistory } from './GenerationHistory';
 import { PronunciationDict } from './PronunciationDict';
@@ -20,13 +22,32 @@ interface VoicePreset {
   tags?: string[];
 }
 
-export function VoiceStudio({ sttRunning, ttsRunning }: { sttRunning: boolean; ttsRunning: boolean }) {
+export function VoiceStudio({ sttRunning, ttsRunning, applyTemplate, onTemplateApplied }: { sttRunning: boolean; ttsRunning: boolean; applyTemplate?: { category: string; config: Record<string, unknown> } | null; onTemplateApplied?: () => void }) {
   const [tab, setTab] = useState<Tab>('stt');
   const [presets, setPresets] = useState<VoicePreset[]>([]);
 
   useEffect(() => {
     fetch('/api/v1/voice/presets').then(r => r.json()).then((data: VoicePreset[]) => setPresets(data)).catch(() => {});
   }, []);
+
+  const { addToast } = useToast();
+
+  useEffect(() => {
+    if (applyTemplate?.category === 'voice' && applyTemplate.config) {
+      const cfg = applyTemplate.config as { tab?: string };
+      if (cfg.tab) setTab(cfg.tab as Tab);
+      onTemplateApplied?.();
+    }
+  }, [applyTemplate]);
+
+  async function handleSaveAsTemplate() {
+    const name = window.prompt('Template name:');
+    if (!name?.trim()) return;
+    try {
+      await api.createTemplate({ name: name.trim(), category: 'voice', config: JSON.stringify({ tab }) });
+      addToast('Template saved', 'success');
+    } catch { addToast('Failed to save template', 'error'); }
+  }
 
   return (
     <div className="flex h-full flex-col">
@@ -39,9 +60,10 @@ export function VoiceStudio({ sttRunning, ttsRunning }: { sttRunning: boolean; t
             ))}
           </div>
         </div>
-        <div className="flex gap-2 text-xs">
+        <div className="flex items-center gap-2 text-xs">
           <span className={`rounded px-2 py-0.5 ${sttRunning ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-gray-800 text-gray-500 border border-gray-700'}`}>STT {sttRunning ? 'ON' : 'OFF'}</span>
           <span className={`rounded px-2 py-0.5 ${ttsRunning ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-gray-800 text-gray-500 border border-gray-700'}`}>TTS {ttsRunning ? 'ON' : 'OFF'}</span>
+          <button onClick={handleSaveAsTemplate} className="rounded border border-gray-700 px-2 py-0.5 text-[10px] text-gray-500 hover:text-gray-300 hover:border-gray-600 transition-colors">Save as Template</button>
         </div>
       </div>
       {tab === 'stt' ? <STTTab running={sttRunning} /> : tab === 'tts' ? <TTSTab running={ttsRunning} presets={presets} onPresetsChange={() => fetch('/api/v1/voice/presets').then(r => r.json()).then((data: VoicePreset[]) => setPresets(data))} /> : tab === 'history' ? <GenerationHistory /> : tab === 'dict' ? <PronunciationDict /> : tab === 'batch' ? <BatchGeneration ttsRunning={ttsRunning} presets={presets} /> : tab === 'dialogue' ? <DialogueEditor ttsRunning={ttsRunning} presets={presets} /> : <CompareView ttsRunning={ttsRunning} presets={presets} />}

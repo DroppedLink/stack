@@ -1,4 +1,4 @@
-import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry } from './types';
+import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry, Template, ConfigResponse, ConfigUpdateRequest } from './types';
 
 const BASE = '/api/v1';
 
@@ -151,9 +151,46 @@ export const api = {
   deleteMusicSample: (id: string) =>
     request<{ status: string }>(`/music/samples/${id}`, { method: 'DELETE' }),
 
+
+  // Templates
+  getTemplates: (category?: string) =>
+    request<Template[]>(`/templates${category ? '?category=' + category : ''}`),
+  createTemplate: (data: { name: string; category: string; description?: string; config: string }) =>
+    request<Template>('/templates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+  updateTemplate: (id: string, data: { name?: string; category?: string; description?: string; config?: string }) =>
+    request<Template>(`/templates/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+  deleteTemplate: (id: string) =>
+    request<{ status: string }>(`/templates/${id}`, { method: 'DELETE' }),
+  useTemplate: (id: string) =>
+    request<Template>(`/templates/${id}/use`, { method: 'POST' }),
+  pinTemplate: (id: string) =>
+    request<Template>(`/templates/${id}/pin`, { method: 'POST' }),
+
   // Activity Timeline
   getActivities: (params?: { limit?: number; offset?: number; type?: string }) =>
     request<ActivityEntry[]>(`/system/activities${params ? '?' + new URLSearchParams(
       Object.entries(params).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)])
     ).toString() : ''}`),
+
+  // Config Management
+  getConfig: () =>
+    request<ConfigResponse>('/system/config'),
+  updateConfig: (data: ConfigUpdateRequest) =>
+    request<{ status: string; config: ConfigResponse }>('/system/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+  reloadConfig: () =>
+    request<{ status: string; config: ConfigResponse }>('/system/config/reload', {
+      method: 'POST',
+    }),
 };

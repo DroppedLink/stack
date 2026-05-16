@@ -1,4 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { api } from '../api';
+import { useToast } from '../components/Toast';
 
 type Mode = 'thinking' | 'fast';
 
@@ -11,6 +13,8 @@ interface Message {
 interface Props {
   llmRunning: boolean;
   onStart: (id: string) => void;
+  applyTemplate?: { category: string; config: Record<string, unknown> } | null;
+  onTemplateApplied?: () => void;
 }
 
 const MODEL_NAME = 'Intel/Qwen3.5-122B-A10B-int4-AutoRound';
@@ -22,8 +26,26 @@ function getEndpoint(mode: Mode): string {
     : `${BASE_URL}/v1/fast/chat/completions`;
 }
 
-export function ChatView({ llmRunning, onStart }: Props) {
+export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied }: Props) {
   const [mode, setMode] = useState<Mode>('thinking');
+  const { addToast } = useToast();
+
+  useEffect(() => {
+    if (applyTemplate?.category === 'chat' && applyTemplate.config) {
+      const cfg = applyTemplate.config as { mode?: string };
+      if (cfg.mode === 'thinking' || cfg.mode === 'fast') setMode(cfg.mode as Mode);
+      onTemplateApplied?.();
+    }
+  }, [applyTemplate]);
+
+  async function handleSaveAsTemplate() {
+    const name = window.prompt('Template name:');
+    if (!name?.trim()) return;
+    try {
+      await api.createTemplate({ name: name.trim(), category: 'chat', config: JSON.stringify({ mode }) });
+      addToast('Template saved', 'success');
+    } catch { addToast('Failed to save template', 'error'); }
+  }
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
@@ -192,6 +214,12 @@ export function ChatView({ llmRunning, onStart }: Props) {
           }`}
         >
           Fast
+        </button>
+        <button
+          onClick={handleSaveAsTemplate}
+          className='ml-auto rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-[11px] text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors'
+        >
+          Save as Template
         </button>
       </div>
 

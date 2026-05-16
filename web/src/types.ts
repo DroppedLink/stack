@@ -211,3 +211,60 @@ export interface ActivityEntry {
   status: string;
   metadata: Record<string, any> | null;
 }
+
+export interface Template {
+  id: string;
+  name: string;
+  category: 'chat' | 'music' | 'voice';
+  description: string;
+  config: string;
+  created_at: string;
+  updated_at: string;
+  usage_count: number;
+  pinned: boolean;
+}
+
+// --- Config Management ---
+
+export interface ConfigMemory {
+  system_reserved_gb: number;
+  stack_overhead_gb: number;
+  scan_interval_s: number;
+}
+
+export interface ConfigRegistry {
+  watched_paths: string[];
+  scan_interval_s: number;
+}
+
+export interface ConfigService {
+  id: string;
+  name: string;
+  type: string;
+  backend: string;
+  runner: string;
+  model_name: string;
+  estimated_vram_gb: number;
+  priority: number;
+  capabilities: string[];
+  note: string;
+  env: Record<string, string> | null;
+  port: number;
+}
+
+export interface ConfigResponse {
+  server: Record<string, unknown>;
+  memory: ConfigMemory;
+  registry: ConfigRegistry;
+  model_defaults: Record<string, unknown>;
+  model_overrides: Record<string, unknown>;
+  builtin_services: ConfigService[];
+  api_keys: string[];
+}
+
+export interface ConfigUpdateRequest {
+  memory?: ConfigMemory;
+  registry?: ConfigRegistry;
+  builtin_services?: ConfigService[];
+}
+

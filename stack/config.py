@@ -1,8 +1,15 @@
-from dataclasses import dataclass, field
+import dataclasses
+import os
+import tempfile
+from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import List
 
 import yaml
+
+
+# Fields whose values should be masked when serializing for API responses
+_SECRET_PATTERNS = ("api_key", "secret", "password", "token")
 
 
 @dataclass
@@ -55,6 +62,7 @@ class BuiltinService:
     capabilities: list[str] = field(default_factory=list)
     note: str = ""
     env: dict[str, str] | None = None
+    port: int = 0  # fixed port for the runner; 0 = auto-allocate
 
 
 @dataclass
@@ -66,6 +74,83 @@ class StackConfig:
     model_overrides: dict[str, ModelOverride] = field(default_factory=dict)
     builtin_services: list[BuiltinService] = field(default_factory=list)
     api_keys: list[str] = field(default_factory=list)
+
+
+def _mask_value(key: str, value: object) -> object:
+    """Mask values for keys that look like secrets."""
+    key_lower = key.lower()
+    if any(p in key_lower for p in _SECRET_PATTERNS):
+        if isinstance(value, str) and value:
+            return value[:3] + "****"
+        if isinstance(value, list):
+            return [v[:3] + "****" if isinstance(v, str) and v else "****" for v in value]
+    return value
+
+
+def _dataclass_to_dict(obj: object, mask_secrets: bool = True) -> object:
+    """Recursively convert a dataclass to a dict, optionally masking secrets."""
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        result = {}
+        for f in dataclasses.fields(obj):
+            val = getattr(obj, f.name)
+            result[f.name] = _dataclass_to_dict(val, mask_secrets) if dataclasses.is_dataclass(val) and not isinstance(val, type) else (
+                [_dataclass_to_dict(v, mask_secrets) for v in val] if isinstance(val, list) else (
+                    {k: _dataclass_to_dict(v, mask_secrets) for k, v in val.items()} if isinstance(val, dict) else (
+                        _mask_value(f.name, val) if mask_secrets else val
+                    )
+                )
+            )
+        return result
+    return obj
+
+
+def config_to_dict(cfg: StackConfig, mask_secrets: bool = True) -> dict:
+    """Serialize a StackConfig to a plain dict.
+
+    When *mask_secrets* is True (the default), values for keys containing
+    api_key/secret/password/token are obfuscated so they are safe to return
+    in API responses.
+    """
+    return _dataclass_to_dict(cfg, mask_secrets=mask_secrets)
+
+
+def save_config(cfg: StackConfig, path: str | Path = "config.yaml") -> None:
+    """Write *cfg* to *path* as YAML using an atomic write (write-to-temp then rename).
+
+    This avoids leaving a partially-written config file if the process is
+    interrupted mid-write.
+    """
+    path = Path(path)
+
+    # Build the raw dict matching config.yaml structure
+    raw: dict = {
+        "server": asdict(cfg.server),
+        "memory": asdict(cfg.memory),
+        "registry": asdict(cfg.registry),
+        "models": {
+            "defaults": asdict(cfg.model_defaults),
+            "overrides": {name: asdict(ovr) for name, ovr in cfg.model_overrides.items()},
+        },
+        "services": [asdict(svc) for svc in cfg.builtin_services],
+    }
+    if cfg.api_keys:
+        raw["api_keys"] = cfg.api_keys
+
+    # Atomic write: write to temp file in same dir, then rename
+    dir_path = path.parent
+    dir_path.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(dir_path), suffix=".yaml.tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            yaml.dump(raw, f, default_flow_style=False, sort_keys=False)
+        os.replace(tmp_path, str(path))
+    except BaseException:
+        # Clean up temp file on error
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def load_config(path: str | Path = "config.yaml") -> StackConfig:

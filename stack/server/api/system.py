@@ -7,13 +7,15 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
-from stack.config import StackConfig
+from stack.config import StackConfig, config_to_dict, save_config, load_config
 from stack.core.arbiter import Arbiter
 from stack.core.registry import Registry
 from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.models import (
     ActivityEntry,
+    ConfigResponse,
+    ConfigUpdateRequest,
     EvaluateRequest,
     EvaluateResponse,
     ExecuteRequest,
@@ -418,6 +420,71 @@ async def get_activities(
 ):
     activities = await _db.get_activities(limit=limit, offset=offset, activity_type=type)
     return [ActivityEntry(**a) for a in activities]
+
+
+# --- Config Management ---
+
+_CONFIG_PATH = "config.yaml"
+
+
+@router.get("/system/config", response_model=ConfigResponse)
+async def get_config():
+    """Return the current configuration with secrets masked."""
+    return config_to_dict(_config, mask_secrets=True)
+
+
+@router.patch("/system/config")
+async def update_config(data: ConfigUpdateRequest):
+    """Update safe configuration fields and persist to disk atomically."""
+    if data.memory is not None:
+        _config.memory.system_reserved_gb = data.memory.system_reserved_gb
+        _config.memory.stack_overhead_gb = data.memory.stack_overhead_gb
+        _config.memory.scan_interval_s = data.memory.scan_interval_s
+
+    if data.registry is not None:
+        _config.registry.watched_paths = data.registry.watched_paths
+        _config.registry.scan_interval_s = data.registry.scan_interval_s
+
+    if data.builtin_services is not None:
+        from stack.config import BuiltinService
+        _config.builtin_services = [BuiltinService(**s.model_dump()) for s in data.builtin_services]
+
+    save_config(_config, _CONFIG_PATH)
+
+    await _db.log_activity(
+        "system",
+        "Configuration updated",
+        description="Settings saved via the Settings UI",
+        status="info",
+        metadata={"fields": [k for k, v in data.model_dump().items() if v is not None]},
+    )
+
+    return {"status": "ok", "config": config_to_dict(_config, mask_secrets=True)}
+
+
+@router.post("/system/config/reload")
+async def reload_config():
+    """Reload configuration from disk, replacing the in-memory config."""
+    global _config
+    new_cfg = load_config(_CONFIG_PATH)
+    # Copy mutable fields into the existing config object so all modules
+    # holding a reference to _config see the updates.
+    _config.server = new_cfg.server
+    _config.memory = new_cfg.memory
+    _config.registry = new_cfg.registry
+    _config.model_defaults = new_cfg.model_defaults
+    _config.model_overrides = new_cfg.model_overrides
+    _config.builtin_services = new_cfg.builtin_services
+    _config.api_keys = new_cfg.api_keys
+
+    await _db.log_activity(
+        "system",
+        "Configuration reloaded from disk",
+        description="Full reload triggered via the Settings UI",
+        status="info",
+    )
+
+    return {"status": "ok", "config": config_to_dict(_config, mask_secrets=True)}
 
 
 @router.get("/docs")

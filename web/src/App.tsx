@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { ModelInfo } from './types';
 import { api } from './api';
-import { useWebSocket } from './hooks';
+import { useWebSocket, useKeyboardShortcuts } from './hooks';
 import { ToastProvider, useToast } from './components/Toast';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ThemeProvider, useTheme } from './components/ThemeProvider';
@@ -16,8 +16,10 @@ import { MusicWizard } from './views/MusicWizard';
 import { HelpHub } from './views/HelpHub';
 import { ChatView } from './views/ChatView';
 import { ActivityView } from './views/ActivityView';
+import { TemplatesView } from './views/TemplatesView';
+import { SettingsView } from './views/SettingsView';
 
-type View = 'overview' | 'catalog' | 'voice' | 'music' | 'chat' | 'planner' | 'monitor' | 'help' | 'activity';
+type View = 'overview' | 'catalog' | 'voice' | 'music' | 'chat' | 'planner' | 'monitor' | 'help' | 'activity' | 'library' | 'settings';
 
 const navItems: { key: View; label: string }[] = [
   { key: 'overview', label: 'Overview' },
@@ -28,6 +30,8 @@ const navItems: { key: View; label: string }[] = [
   { key: 'planner', label: 'Planner' },
   { key: 'monitor', label: 'Monitor' },
   { key: 'activity', label: 'Activity' },
+  { key: 'library', label: '★ Library' },
+  { key: 'settings', label: 'Settings' },
   { key: 'help', label: 'Help' },
 ];
 
@@ -36,9 +40,22 @@ function AppContent() {
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [selectedModel, setSelectedModel] = useState<ModelInfo | null>(null);
   const [manualMode, setManualMode] = useState(false);
+  const [applyTemplate, setApplyTemplate] = useState<{category: string; config: Record<string, unknown>} | null>(null);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const { status, connectionState } = useWebSocket('/ws');
   const { addToast } = useToast();
   const { theme, toggle } = useTheme();
+
+  const viewKeys: Record<string, View> = { '1': 'overview', '2': 'catalog', '3': 'chat', '4': 'voice', '5': 'music', '6': 'activity', '7': 'planner', '8': 'monitor', '9': 'help', '0': 'library', 's': 'settings' };
+  const keyLabels: Record<View, string> = { overview: '1', catalog: '2', chat: '3', voice: '4', music: '5', activity: '6', planner: '7', monitor: '8', library: '0', settings: 's', help: '9' };
+
+  const shortcuts = useCallback(() => ({
+    ...Object.fromEntries(Object.entries(viewKeys).map(([k, v]) => [k, () => { setView(v); setSelectedModel(null); setManualMode(false); }])),
+    '?': () => setShowShortcuts(true),
+    Escape: () => setShowShortcuts(false),
+  }), []);
+
+  useKeyboardShortcuts(shortcuts());
 
   const refreshModels = useCallback(async () => {
     try {
@@ -69,6 +86,11 @@ function AppContent() {
     refreshModels();
   }
 
+  function handleUseTemplate(category: string, config: Record<string, unknown>) {
+    setApplyTemplate({ category, config });
+    setView(category as View);
+  }
+
   function handleSelectModel(model: ModelInfo) {
     setSelectedModel(model);
   }
@@ -96,6 +118,7 @@ function AppContent() {
                 }`}
               >
                 {item.label}
+                <span className="ml-1 text-[10px] text-gray-400 dark:text-gray-500 font-mono">{keyLabels[item.key]}</span>
               </button>
             ))}
           </nav>
@@ -158,6 +181,8 @@ function AppContent() {
             <VoiceStudio
               sttRunning={models.some((m) => m.id === 'whisper-stt' && m.status === 'running')}
               ttsRunning={models.some((m) => m.id === 'f5-tts' && m.status === 'running')}
+              applyTemplate={view === 'voice' ? applyTemplate : null}
+              onTemplateApplied={() => setApplyTemplate(null)}
             />
           </ErrorBoundary>
         ) : view === 'music' ? (
@@ -171,6 +196,8 @@ function AppContent() {
                 aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
                 onStart={handleStart}
                 onManualMode={() => setManualMode(true)}
+                applyTemplate={view === 'music' ? applyTemplate : null}
+                onTemplateApplied={() => setApplyTemplate(null)}
               />
             )}
           </ErrorBoundary>
@@ -179,11 +206,17 @@ function AppContent() {
             <ChatView
               llmRunning={models.some((m) => m.id === 'qwen-122b' && m.status === 'running')}
               onStart={handleStart}
+              applyTemplate={view === 'chat' ? applyTemplate : null}
+              onTemplateApplied={() => setApplyTemplate(null)}
             />
           </ErrorBoundary>
         ) : view === 'planner' ? (
           <ErrorBoundary>
             <ResourcePlanner models={models} onRefresh={refreshModels} />
+          </ErrorBoundary>
+        ) : view === 'library' ? (
+          <ErrorBoundary>
+            <TemplatesView onUseTemplate={handleUseTemplate} />
           </ErrorBoundary>
         ) : view === 'help' ? (
           <ErrorBoundary>
@@ -192,6 +225,10 @@ function AppContent() {
         ) : view === 'activity' ? (
           <ErrorBoundary>
             <ActivityView />
+          </ErrorBoundary>
+        ) : view === 'settings' ? (
+          <ErrorBoundary>
+            <SettingsView />
           </ErrorBoundary>
         ) : (
           <ErrorBoundary>
@@ -206,6 +243,31 @@ function AppContent() {
         >
           Wizard Mode
         </button>
+      )}
+
+      {showShortcuts && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={() => setShowShortcuts(false)}>
+          <div className="mx-4 w-full max-w-sm rounded-xl bg-white dark:bg-gray-800 p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <h2 className="text-lg font-bold mb-4 text-gray-900 dark:text-white">Keyboard Shortcuts</h2>
+            <div className="space-y-2 text-sm">
+              {Object.entries(viewKeys).map(([key, v]) => (
+                <div key={key} className="flex justify-between">
+                  <span className="font-mono bg-gray-100 dark:bg-gray-700 px-2 py-0.5 rounded text-gray-700 dark:text-gray-300">{key}</span>
+                  <span className="text-gray-600 dark:text-gray-400">{navItems.find(n => n.key === v)?.label}</span>
+                </div>
+              ))}
+              <div className="flex justify-between pt-2 border-t border-gray-200 dark:border-gray-700">
+                <span className="font-mono bg-gray-100 dark:bg-gray-700 px-2 py-0.5 rounded text-gray-700 dark:text-gray-300">?</span>
+                <span className="text-gray-600 dark:text-gray-400">Show this help</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="font-mono bg-gray-100 dark:bg-gray-700 px-2 py-0.5 rounded text-gray-700 dark:text-gray-300">Esc</span>
+                <span className="text-gray-600 dark:text-gray-400">Close overlay</span>
+              </div>
+            </div>
+            <button onClick={() => setShowShortcuts(false)} className="mt-4 w-full rounded-lg bg-gray-100 dark:bg-gray-700 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600 transition-colors">Close</button>
+          </div>
+        </div>
       )}
     </div>
   );

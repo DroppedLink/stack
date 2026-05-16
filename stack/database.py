@@ -121,6 +121,20 @@ CREATE TABLE IF NOT EXISTS activity_log (
 )
 """
 
+CREATE_TEMPLATES = """
+CREATE TABLE IF NOT EXISTS templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    description TEXT,
+    config TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    usage_count INTEGER DEFAULT 0,
+    pinned INTEGER DEFAULT 0
+)
+"""
+
 
 class Database:
     def __init__(self, db_path: str = "stack.db"):
@@ -139,6 +153,7 @@ class Database:
             await self._conn.execute(CREATE_MUSIC_PRESETS)
             await self._conn.execute(CREATE_MUSIC_HISTORY)
             await self._conn.execute(CREATE_ACTIVITY_LOG)
+            await self._conn.execute(CREATE_TEMPLATES)
             # Migrate music_history: add columns added after initial schema
             for col, ddl in [
                 ("caption", "TEXT DEFAULT ''"),
@@ -736,3 +751,105 @@ class Database:
             "DELETE FROM activity_log WHERE timestamp < ?", (cutoff,)
         )
         await self._conn.commit()
+
+    # --- Templates ---
+
+    async def create_template(self, name: str, category: str, config: str,
+                              description: str = "") -> dict:
+        template_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        await self._conn.execute(
+            """INSERT INTO templates (id, name, category, description, config,
+               created_at, updated_at, usage_count, pinned)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)""",
+            (template_id, name, category, description, config, now, now),
+        )
+        await self._conn.commit()
+        return {
+            "id": template_id, "name": name, "category": category,
+            "description": description, "config": config,
+            "created_at": now, "updated_at": now,
+            "usage_count": 0, "pinned": False,
+        }
+
+    async def get_templates(self, category: str | None = None) -> list[dict]:
+        if category:
+            cursor = await self._conn.execute(
+                "SELECT * FROM templates WHERE category = ? ORDER BY pinned DESC, usage_count DESC, name",
+                (category,),
+            )
+        else:
+            cursor = await self._conn.execute(
+                "SELECT * FROM templates ORDER BY pinned DESC, usage_count DESC, name"
+            )
+        rows = await cursor.fetchall()
+        return [self._row_to_template(r) for r in rows]
+
+    async def get_template(self, template_id: str) -> dict | None:
+        cursor = await self._conn.execute(
+            "SELECT * FROM templates WHERE id = ?", (template_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_template(row) if row else None
+
+    async def update_template(self, template_id: str, name: str | None = None,
+                               category: str | None = None,
+                               description: str | None = None,
+                               config: str | None = None) -> dict | None:
+        now = datetime.now(timezone.utc).isoformat()
+        updates = ["updated_at = ?"]
+        params = [now]
+        if name is not None:
+            updates.append("name = ?")
+            params.append(name)
+        if category is not None:
+            updates.append("category = ?")
+            params.append(category)
+        if description is not None:
+            updates.append("description = ?")
+            params.append(description)
+        if config is not None:
+            updates.append("config = ?")
+            params.append(config)
+        params.append(template_id)
+        await self._conn.execute(
+            f"UPDATE templates SET {', '.join(updates)} WHERE id = ?", params
+        )
+        await self._conn.commit()
+        return await self.get_template(template_id)
+
+    async def delete_template(self, template_id: str):
+        await self._conn.execute(
+            "DELETE FROM templates WHERE id = ?", (template_id,)
+        )
+        await self._conn.commit()
+
+    async def increment_template_usage(self, template_id: str):
+        await self._conn.execute(
+            "UPDATE templates SET usage_count = usage_count + 1, updated_at = ? WHERE id = ?",
+            (datetime.now(timezone.utc).isoformat(), template_id),
+        )
+        await self._conn.commit()
+        return await self.get_template(template_id)
+
+    async def toggle_template_pin(self, template_id: str) -> dict | None:
+        await self._conn.execute(
+            "UPDATE templates SET pinned = CASE WHEN pinned = 1 THEN 0 ELSE 1 END, updated_at = ? WHERE id = ?",
+            (datetime.now(timezone.utc).isoformat(), template_id),
+        )
+        await self._conn.commit()
+        return await self.get_template(template_id)
+
+    @staticmethod
+    def _row_to_template(row) -> dict:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "category": row["category"],
+            "description": row["description"] or "",
+            "config": row["config"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "usage_count": row["usage_count"],
+            "pinned": bool(row["pinned"]),
+        }

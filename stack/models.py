@@ -418,3 +418,82 @@ class VoiceHistoryUpdateRequest(BaseModel):
             ],
         },
     }
+
+class TemplateCreate(BaseModel):
+    """Request body for POST /templates."""
+    name: str = Field(..., min_length=1, max_length=200, description='Template name')
+    category: str = Field(..., pattern='^(chat|music|voice)$', description='Category')
+    description: str = Field(default='', max_length=500, description='Description')
+    config: str = Field(..., description='JSON config blob')
+
+
+class TemplateUpdate(BaseModel):
+    """Request body for PATCH /templates/{id}."""
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    category: str | None = Field(default=None, pattern='^(chat|music|voice)$')
+    description: str | None = Field(default=None, max_length=500)
+    config: str | None = None
+
+
+class TemplateResponse(BaseModel):
+    id: str
+    name: str
+    category: str
+    description: str
+    config: str
+    created_at: str
+    updated_at: str
+    usage_count: int
+    pinned: bool
+
+
+# --- Config Management ---
+
+
+class ConfigMemoryResponse(BaseModel):
+    system_reserved_gb: float
+    stack_overhead_gb: float
+    scan_interval_s: float
+
+
+class ConfigRegistryResponse(BaseModel):
+    watched_paths: list[str]
+    scan_interval_s: float
+
+
+class ConfigServiceResponse(BaseModel):
+    id: str
+    name: str
+    type: str
+    backend: str
+    runner: str
+    model_name: str
+    estimated_vram_gb: float
+    priority: int
+    capabilities: list[str]
+    note: str
+    env: dict[str, str] | None
+    port: int
+
+
+class ConfigResponse(BaseModel):
+    """Full config response returned by GET /system/config."""
+    server: dict
+    memory: ConfigMemoryResponse
+    registry: ConfigRegistryResponse
+    model_defaults: dict
+    model_overrides: dict
+    builtin_services: list[ConfigServiceResponse]
+    api_keys: list[str]
+
+
+class ConfigUpdateRequest(BaseModel):
+    """Allowed fields for PATCH /system/config.
+
+    Only safe, non-destructive fields can be updated. Server host/port and
+    api_keys are intentionally excluded from updates via this endpoint.
+    """
+    memory: ConfigMemoryResponse | None = None
+    registry: ConfigRegistryResponse | None = None
+    builtin_services: list[ConfigServiceResponse] | None = None
+

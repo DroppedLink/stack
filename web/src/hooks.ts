@@ -72,6 +72,22 @@ export interface HealthStatus {
 
 const healthCache = { data: null as HealthStatus | null, timestamp: 0 };
 
+export function useKeyboardShortcuts(shortcuts: Record<string, () => void>) {
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      const t = e.target as HTMLElement;
+      if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable) {
+        if (e.key === 'Escape') t.blur();
+        return;
+      }
+      const handler = shortcuts[e.key];
+      if (handler) { e.preventDefault(); handler(); }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [shortcuts]);
+}
+
 export function useHealthPoll(serviceId: string, intervalMs = 5000) {
   const [health, setHealth] = useState<HealthStatus | null>(healthCache.data);
 

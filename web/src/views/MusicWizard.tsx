@@ -12,6 +12,8 @@ interface Props {
   aceStepRunning: boolean;
   onStart: (id: string) => void;
   onManualMode: () => void;
+  applyTemplate?: { category: string; config: Record<string, unknown> } | null;
+  onTemplateApplied?: () => void;
 }
 
 let cardIdCounter = 0;
@@ -19,7 +21,7 @@ function nextCardId() {
   return `card-${++cardIdCounter}-${Date.now()}`;
 }
 
-export function MusicWizard({ aceStepRunning, onStart, onManualMode }: Props) {
+export function MusicWizard({ aceStepRunning, onStart, onManualMode, applyTemplate, onTemplateApplied }: Props) {
   const [cards, setCards] = useState<MusicConfigCard[]>([]);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [language, setLanguage] = useState(() => localStorage.getItem('music-language') || 'English');
@@ -37,6 +39,15 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode }: Props) {
       timeoutsRef.current.forEach(clearTimeout);
     };
   }, []);
+
+  useEffect(() => {
+    if (applyTemplate?.category === 'music' && applyTemplate.config) {
+      const cfg = applyTemplate.config as unknown as MusicConfig;
+      const id = addCard(cfg, 'manual');
+      setSelectedCardId(id);
+      onTemplateApplied?.();
+    }
+  }, [applyTemplate]);
 
   useEffect(() => {
     api.fetchLoRAs().then(setLoras).catch((e) => {
@@ -159,6 +170,17 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode }: Props) {
     }
   }
 
+  async function handleSaveAsTemplate() {
+    const name = window.prompt('Template name:');
+    if (!name?.trim()) return;
+    const config = selectedCard?.config ?? cards[0]?.config;
+    if (!config) { addToast('No config to save', 'error'); return; }
+    try {
+      await api.createTemplate({ name: name.trim(), category: 'music', config: JSON.stringify(config) });
+      addToast('Template saved', 'success');
+    } catch { addToast('Failed to save template', 'error'); }
+  }
+
   return (
     <div className="flex h-full flex-col">
       <MusicToolbar
@@ -177,6 +199,9 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode }: Props) {
           <button onClick={() => setError(null)} className="ml-3 text-xs text-red-600 dark:text-red-400 hover:text-red-500 dark:hover:text-red-300">&times;</button>
         </div>
       )}
+      <div className="flex items-center border-b border-gray-200 dark:border-gray-800 px-4 py-1">
+        <button onClick={handleSaveAsTemplate} className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-[11px] text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors">Save as Template</button>
+      </div>
       <div className="flex flex-1 overflow-hidden">
         {showLibrary ? (
           <div className="w-full">
