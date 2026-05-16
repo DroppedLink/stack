@@ -1,4 +1,6 @@
 import logging
+import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -6,10 +8,13 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from stack.config import load_config
 from stack.core.arbiter import Arbiter
+from stack.core.logging import setup_logging
 from stack.core.registry import Registry
+from stack.core.request_context import request_id
 from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.server.api.auth import init_auth
@@ -21,6 +26,43 @@ from stack.server.api.music import router as music_router, init_music
 from stack.server.ws.handler import ConnectionManager, StateBroadcaster
 
 logger = logging.getLogger("stack")
+
+
+class RequestIDMiddleware(BaseHTTPMiddleware):
+    """Middleware that attaches a request ID to every HTTP request/response.
+
+    - Generates a short UUID if no X-Request-ID header is present
+    - Stores it in the request_id ContextVar for structured logging
+    - Returns it as X-Request-ID on every response
+    - Logs request start/end with method, path, status, and duration
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        # Skip WebSocket and static file noise
+        if request.url.path.startswith("/ws") or request.url.path.startswith("/assets"):
+            return await call_next(request)
+
+        req_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
+        request_id.set(req_id)
+
+        start = time.monotonic()
+        logger.info("--> %s %s", request.method, request.url.path)
+
+        response = await call_next(request)
+
+        elapsed_ms = (time.monotonic() - start) * 1000
+        logger.info(
+            "<-- %s %s %d %.1fms",
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+
+        response.headers["X-Request-ID"] = req_id
+        # Clear context after response
+        request_id.set(None)
+        return response
 
 
 @asynccontextmanager
@@ -84,6 +126,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Stack", version="0.1.0", lifespan=lifespan)
+app.add_middleware(RequestIDMiddleware)
 app.include_router(system_router, prefix="/api/v1")
 app.include_router(services_router, prefix="/api/v1")
 app.include_router(voice_router, prefix="/api/v1")
@@ -167,10 +210,7 @@ else:
 
 
 def main():
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    setup_logging()
     config = load_config()
     uvicorn.run(
         "stack.main:app",

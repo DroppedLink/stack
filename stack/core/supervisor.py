@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 BACKOFF_INITIAL = 5.0
 BACKOFF_CAP = 60.0
+_MAX_BUFFER_BYTES = 1_000_000
 
 STATE_FILE = Path("stack.state.json")
 
@@ -95,6 +96,7 @@ class Supervisor:
         self._port_map: dict[str, int] = {}
         # Tracked restart tasks so they can be cancelled on shutdown
         self._scheduled_restarts: dict[str, asyncio.Task] = {}
+        self.shutdown_event: asyncio.Event = asyncio.Event()
         for svc in config.builtin_services:
             if svc.port:
                 self._port_map[svc.id] = svc.port
@@ -426,8 +428,18 @@ class Supervisor:
                 if not line:
                     break
                 buffer.append(line.decode("utf-8", errors="replace").rstrip())
+                # Enforce byte limit
+                self._trim_buffer(buffer)
         except Exception:
             pass
+
+    @staticmethod
+    def _trim_buffer(buffer: deque):
+        """Trim buffer from the left until total byte size is under _MAX_BUFFER_BYTES."""
+        total = sum(len(line.encode()) for line in buffer)
+        while total > _MAX_BUFFER_BYTES and buffer:
+            removed = buffer.popleft()
+            total -= len(removed.encode())
 
     # --- Stop ---
 
@@ -477,12 +489,48 @@ class Supervisor:
         self._write_state()
         return True
 
+    async def drain(self, timeout: float = 30.0):
+        """Wait for active processes to finish in-flight work before shutdown.
+
+        Uses a simple heuristic: processes started within the last 60 seconds
+        are considered potentially still doing initial work. Waits up to
+        *timeout* seconds for them to stabilize.
+        """
+        cutoff = time.time() - 60.0
+        active = [
+            mid for mid, info in self.processes.items()
+            if info.process.returncode is None and info.started_at > cutoff
+        ]
+        if not active:
+            return
+        logger.info(
+            "Draining %d recently-started process(es): %s",
+            len(active), ", ".join(active),
+        )
+        deadline = time.monotonic() + timeout
+        while active and time.monotonic() < deadline:
+            still_active = []
+            for mid in active:
+                info = self.processes.get(mid)
+                if info and info.process.returncode is None and info.started_at > cutoff:
+                    still_active.append(mid)
+            if not still_active:
+                break
+            active = still_active
+            await asyncio.sleep(1.0)
+        if active:
+            logger.warning("Drain timed out with %d process(es) still active", len(active))
+
     async def stop_all(self):
         """Gracefully stop all services and persist state."""
+        self.shutdown_event.set()
+
         # Cancel any pending restart tasks to prevent orphaned processes
         for mid, task in list(self._scheduled_restarts.items()):
             task.cancel()
         self._scheduled_restarts.clear()
+
+        await self.drain()
 
         for model_id in list(self.processes.keys()):
             await self.stop_model(model_id)
@@ -509,8 +557,18 @@ class Supervisor:
         info = self.processes.get(model_id)
         return int(time.time() - info.started_at) if info else 0
 
-    def get_logs(self, model_id: str, lines: int = 100) -> list[str]:
+    def get_logs(self, model_id: str, lines: int = 100, max_bytes: int | None = None) -> list[str]:
         info = self.processes.get(model_id)
         if not info:
             return []
-        return list(info.stdout_buffer)[-lines:] + list(info.stderr_buffer)[-lines:]
+        result = list(info.stdout_buffer)[-lines:] + list(info.stderr_buffer)[-lines:]
+        if max_bytes is not None:
+            total = 0
+            trimmed = []
+            for line in reversed(result):
+                total += len(line.encode())
+                if total > max_bytes:
+                    break
+                trimmed.append(line)
+            result = list(reversed(trimmed))
+        return result

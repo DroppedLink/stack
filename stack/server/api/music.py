@@ -12,9 +12,20 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import FileResponse, StreamingResponse
 
 from stack.config import StackConfig
+from stack.core.request_context import request_id
 from stack.core.supervisor import Supervisor
 from stack.database import Database
-from stack.models import MusicChatRequest, MusicConfig, MusicPreset, MusicGeneration, LoRAModel
+from stack.models import (
+    MusicChatRequest,
+    MusicConfig,
+    MusicGenerateRequest,
+    MusicHistoryUpdateRequest,
+    MusicPresetCreateRequest,
+    MusicPresetUpdateRequest,
+    MusicPreset,
+    MusicGeneration,
+    LoRAModel,
+)
 from stack.server.api.services import _get_service_endpoint
 
 logger = logging.getLogger("stack.music")
@@ -170,24 +181,17 @@ async def list_presets():
 
 
 @router.post("/music/presets")
-async def create_preset(data: dict):
-    name = data.get("name", "").strip()
-    if not name:
-        raise HTTPException(400, "Preset name is required")
-    config = MusicConfig(**data.get("config", {}))
-    preset = await _db.save_music_preset(name, config)
+async def create_preset(data: MusicPresetCreateRequest):
+    preset = await _db.save_music_preset(data.name, data.config)
     return {"status": "ok", "preset": preset}
 
 
 @router.patch("/music/presets/{preset_id}")
-async def update_preset(preset_id: str, data: dict):
+async def update_preset(preset_id: str, data: MusicPresetUpdateRequest):
     preset = await _db.get_music_preset(preset_id)
     if not preset:
         raise HTTPException(404, "Preset not found")
-    name = data.get("name")
-    config_data = data.get("config")
-    config = MusicConfig(**config_data) if config_data else None
-    updated = await _db.update_music_preset(preset_id, name=name, config=config)
+    updated = await _db.update_music_preset(preset_id, name=data.name, config=data.config)
     return {"status": "ok", "preset": updated}
 
 
@@ -201,8 +205,8 @@ async def delete_preset(preset_id: str):
 
 
 @router.post("/music/generate")
-async def generate_music(data: dict):
-    config = MusicConfig(**data.get("config", data))
+async def generate_music(data: MusicGenerateRequest):
+    config = data.config
 
     try:
         endpoint = _get_service_endpoint("ace-step")
@@ -219,7 +223,12 @@ async def generate_music(data: dict):
     if len(_running_generations) >= _MAX_CONCURRENT_GENERATIONS:
         raise HTTPException(429, "Generation already in progress, please wait")
 
-    task = asyncio.create_task(_run_generation(generation.id, config, gen_dir, endpoint))
+    # Capture request ID for propagation into the background task
+    req_id = request_id.get()
+
+    task = asyncio.create_task(
+        _run_generation(generation.id, config, gen_dir, endpoint, req_id)
+    )
     _running_generations.add(task)
     task.add_done_callback(_running_generations.discard)
 
@@ -264,8 +273,12 @@ def _build_acestep_caption(config: MusicConfig) -> str:
     return ", ".join(parts) if parts else "Pop music"
 
 
-async def _run_generation(gen_id: str, config: MusicConfig, gen_dir: Path, acestep_base: str):
+async def _run_generation(
+    gen_id: str, config: MusicConfig, gen_dir: Path, acestep_base: str, req_id: str | None = None
+):
     """Run ACE-Step generation in background via the runner's /generate endpoint."""
+    if req_id:
+        request_id.set(req_id)
     try:
         await asyncio.wait_for(
             _run_generation_inner(gen_id, config, gen_dir, acestep_base),
@@ -364,14 +377,14 @@ async def list_history(starred: bool | None = Query(None)):
 
 
 @router.patch("/music/history/{gen_id}")
-async def update_history(gen_id: str, data: dict):
+async def update_history(gen_id: str, data: MusicHistoryUpdateRequest):
     gen = await _db.get_music_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     await _db.update_music_generation(
         gen_id,
-        starred=data.get("starred"),
-        tags=data.get("tags"),
+        starred=data.starred,
+        tags=data.tags,
     )
     return {"status": "ok"}
 

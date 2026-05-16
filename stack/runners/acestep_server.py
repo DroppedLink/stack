@@ -66,6 +66,7 @@ _gradio_port: int = 7860
 _gradio_host: str = "0.0.0.0"
 _model_ready: bool = False
 _init_error: str | None = None
+_init_permanently_failed: bool = False
 
 
 def _find_acestep() -> Path | None:
@@ -174,7 +175,7 @@ async def _init_model():
     Uses SSE streaming to wait for the actual init result instead of
     a fixed sleep. Retries up to 3 times on failure.
     """
-    global _model_ready, _init_error
+    global _model_ready, _init_error, _init_permanently_failed
 
     if not await _wait_for_gradio():
         _init_error = "Gradio server did not become ready in time"
@@ -227,6 +228,7 @@ async def _init_model():
             if success:
                 _model_ready = True
                 _init_error = None
+                _init_permanently_failed = False
                 logger.info("ACE-Step model initialized successfully")
                 return
             else:
@@ -242,7 +244,8 @@ async def _init_model():
             await asyncio.sleep(wait)
 
     _init_error = f"Model init failed after {max_retries} attempts"
-    logger.error(_init_error)
+    _init_permanently_failed = True
+    logger.error("Model initialization failed permanently after %d attempts. Manual restart required.", max_retries)
 
 
 async def _call_lambda_4(params: list) -> bool:
@@ -334,6 +337,18 @@ async def health():
         )
 
     if not model_status["loaded"]:
+        if _init_permanently_failed:
+            return JSONResponse(
+                {
+                    "status": "failed",
+                    "gradio_alive": True,
+                    "model_loaded": False,
+                    "gradio_port": _gradio_port,
+                    "init_error": "Model initialization failed after 3 attempts. Manual restart required.",
+                    "permanently_failed": True,
+                },
+                status_code=503,
+            )
         return JSONResponse(
             {
                 "status": "initializing",
@@ -360,6 +375,148 @@ async def trigger_init():
         return {"status": "already_initialized"}
     asyncio.create_task(_init_model())
     return {"status": "init_started"}
+
+
+@app.post("/restart-init")
+async def restart_init():
+    """Reset failure state and re-attempt model initialization."""
+    global _model_ready, _init_error, _init_permanently_failed
+    if _model_ready:
+        return {"status": "already_initialized"}
+    _init_error = None
+    _init_permanently_failed = False
+    asyncio.create_task(_init_model())
+    return {"status": "init_started"}
+
+
+@app.post("/generate")
+async def generate(data: dict):
+    """Generate music via the Gradio API using gradio_client subprocess.
+
+    Accepts a simple JSON body with music config fields.
+    Uses ACE-Step's own venv to call gradio_client which handles
+    Audio component serialization correctly.
+    """
+    if not _model_ready:
+        return JSONResponse(
+            {"status": "error", "detail": "Model not initialized"},
+            status_code=503,
+        )
+
+    acestep_dir = _find_acestep()
+    if not acestep_dir:
+        return JSONResponse(
+            {"status": "error", "detail": "ACE-Step installation not found"},
+            status_code=500,
+        )
+
+    caption = data.get("caption", "")
+    lyrics = data.get("lyrics", "")
+    bpm = data.get("bpm", 120)
+    duration = data.get("duration", -1)
+    language = data.get("language", "unknown")
+    batch_size = data.get("batch_size", 1)
+    key = data.get("key", "")
+    time_sig = data.get("time_signature", "")
+    inference_steps = data.get("inference_steps", 20)
+    guidance_scale = data.get("guidance_scale", 15.0)
+    negative_prompt = data.get("negative_prompt", "NO USER INPUT")
+    solver = data.get("solver", "heun")
+    bitrate = data.get("bitrate", "320k")
+    lora_name = data.get("lora_name", "")
+    lora_strength = data.get("lora_strength", 1.0)
+
+    neg_prompt_repr = repr(negative_prompt) if negative_prompt else '"NO USER INPUT"'
+    key_repr = repr(key) if key else '""'
+    time_sig_repr = repr(time_sig) if time_sig else '""'
+    solver_repr = repr(solver)
+    bitrate_repr = repr(bitrate)
+
+    lora_load_block = ""
+    lora_unload_block = "    pass\n"
+    if lora_name:
+        lora_dir = acestep_dir / "loras" / lora_name
+        if lora_dir.is_dir() and (lora_dir / "adapter_config.json").exists():
+            lora_path_repr = repr(str(lora_dir))
+            lora_load_block = f'''
+# Load LoRA adapter
+try:
+    client.predict({lora_path_repr}, api_name="/load_lora")
+    client.predict(True, api_name="/set_use_lora")
+    client.predict({lora_strength}, api_name="/set_lora_scale")
+    print("LoRA loaded: {lora_name}", file=sys.stderr)
+except Exception as e:
+    print(json.dumps({{"status": "error", "detail": "LoRA load failed: " + str(e)}}))
+    raise SystemExit(1)
+'''
+            lora_unload_block = '''    # Unload LoRA adapter
+    try:
+        client.predict(api_name="/unload_lora")
+    except Exception:
+        pass
+'''
+
+    script = f'''
+import sys, json
+sys.path.insert(0, "{acestep_dir}")
+from gradio_client import Client
+
+client = Client("http://localhost:{_gradio_port}")
+{lora_load_block}
+try:
+    params = [
+        {repr(caption)}, {repr(lyrics)}, {bpm}, {key_repr}, {time_sig_repr}, {repr(language)},
+        {inference_steps}, {guidance_scale}, True, "-1", None, {duration}, {batch_size}, None, None,
+        0.0, -1, "Fill the audio semantic mask based on the given conditions:",
+        1.0, 0.0, "text2music", False, False, 0.0, 1.0, 3.0, "ode", {solver_repr},
+        0.0, 0.0, True, "double", 0.05, 0.02, "haar", "", "mp3", {bitrate_repr}, 48000,
+        0.85, False, 2.0, 0, 0.9, {neg_prompt_repr}, True, False, True, False,
+        True, False, False, 0.5, 8, "vocals", [], True, -1.0, 0.0, 0.0, 0.0,
+        1.0, "balanced", 0.5, False,
+    ]
+    result = client.predict(*params, api_name="/generation_wrapper")
+    if isinstance(result, tuple) and len(result) > 8:
+        files = result[8]
+        if isinstance(files, list) and len(files) > 0:
+            print(json.dumps({{"status": "completed", "files": [f for f in files if isinstance(f, str) and f.endswith(".mp3")]}}))
+        else:
+            print(json.dumps({{"status": "error", "detail": "No files in result"}}))
+    else:
+        print(json.dumps({{"status": "error", "detail": "Unexpected result"}}))
+finally:
+{lora_unload_block}
+'''
+
+    python_bin = str(acestep_dir / ".venv" / "bin" / "python")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            python_bin, "-c", script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+        output = stdout.decode().strip()
+        last_line = output.split("\n")[-1] if output else ""
+
+        import json as _json
+        result = _json.loads(last_line)
+
+        if result.get("status") == "completed":
+            return result
+        else:
+            return JSONResponse(result, status_code=500)
+
+    except asyncio.TimeoutError:
+        return JSONResponse(
+            {"status": "error", "detail": "Generation timed out"},
+            status_code=504,
+        )
+    except Exception as e:
+        logger.error("Generation subprocess failed: %s", e)
+        return JSONResponse(
+            {"status": "error", "detail": str(e)},
+            status_code=500,
+        )
 
 
 def main():

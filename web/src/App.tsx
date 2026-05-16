@@ -3,6 +3,7 @@ import { ModelInfo } from './types';
 import { api } from './api';
 import { useWebSocket } from './hooks';
 import { ToastProvider, useToast } from './components/Toast';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Overview } from './views/Overview';
 import { ModelCatalog } from './views/ModelCatalog';
 import { ModelDetail } from './views/ModelDetail';
@@ -121,48 +122,66 @@ function AppContent() {
       {/* Content */}
       <main className="flex-1 overflow-auto p-6">
         {selectedModel ? (
-          <ModelDetail
-            model={selectedModel}
-            onBack={() => setSelectedModel(null)}
-            onRefresh={refreshModels}
-          />
+          <ErrorBoundary>
+            <ModelDetail
+              model={selectedModel}
+              onBack={() => setSelectedModel(null)}
+              onRefresh={refreshModels}
+            />
+          </ErrorBoundary>
         ) : view === 'overview' ? (
-          <Overview
-            status={status}
-            models={models}
-            onStart={handleStart}
-            onStop={handleStop}
-          />
-        ) : view === 'catalog' ? (
-          <ModelCatalog models={models} onSelect={handleSelectModel} />
-        ) : view === 'voice' ? (
-          <VoiceStudio
-            sttRunning={models.some((m) => m.id === 'whisper-stt' && m.status === 'running')}
-            ttsRunning={models.some((m) => m.id === 'f5-tts' && m.status === 'running')}
-          />
-        ) : view === 'music' ? (
-          manualMode ? (
-            <MusicStudio
-              aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
-            />
-          ) : (
-            <MusicWizard
-              aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
+          <ErrorBoundary>
+            <Overview
+              status={status}
+              models={models}
               onStart={handleStart}
-              onManualMode={() => setManualMode(true)}
+              onStop={handleStop}
             />
-          )
+          </ErrorBoundary>
+        ) : view === 'catalog' ? (
+          <ErrorBoundary>
+            <ModelCatalog models={models} onSelect={handleSelectModel} />
+          </ErrorBoundary>
+        ) : view === 'voice' ? (
+          <ErrorBoundary>
+            <VoiceStudio
+              sttRunning={models.some((m) => m.id === 'whisper-stt' && m.status === 'running')}
+              ttsRunning={models.some((m) => m.id === 'f5-tts' && m.status === 'running')}
+            />
+          </ErrorBoundary>
+        ) : view === 'music' ? (
+          <ErrorBoundary>
+            {manualMode ? (
+              <MusicStudio
+                aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
+              />
+            ) : (
+              <MusicWizard
+                aceStepRunning={models.some((m) => m.id === 'ace-step' && m.status === 'running')}
+                onStart={handleStart}
+                onManualMode={() => setManualMode(true)}
+              />
+            )}
+          </ErrorBoundary>
         ) : view === 'chat' ? (
-          <ChatView
-            llmRunning={models.some((m) => m.id === 'qwen-122b' && m.status === 'running')}
-            onStart={handleStart}
-          />
+          <ErrorBoundary>
+            <ChatView
+              llmRunning={models.some((m) => m.id === 'qwen-122b' && m.status === 'running')}
+              onStart={handleStart}
+            />
+          </ErrorBoundary>
         ) : view === 'planner' ? (
-          <ResourcePlanner models={models} onRefresh={refreshModels} />
+          <ErrorBoundary>
+            <ResourcePlanner models={models} onRefresh={refreshModels} />
+          </ErrorBoundary>
         ) : view === 'help' ? (
-          <HelpHub />
+          <ErrorBoundary>
+            <HelpHub />
+          </ErrorBoundary>
         ) : (
-          <SystemMonitor status={status} />
+          <ErrorBoundary>
+            <SystemMonitor status={status} />
+          </ErrorBoundary>
         )}
       </main>
       {manualMode && view === 'music' && (

@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 
 class ModelType(str, Enum):
@@ -176,27 +176,27 @@ class RequestLogEntry(BaseModel):
 
 
 class MusicConfig(BaseModel):
-    title: str = "Untitled"
-    lyrics: str = ""
-    caption: str = ""
-    genre: str = ""
-    sub_style: str = ""
-    tempo: str = "120"
-    mood: str = ""
-    instrumentation: str = ""
-    vocal_description: str = ""
-    duration: int = 180
-    language: str = "English"
-    key: str = ""
-    time_signature: str = "4/4"
-    instrumental: bool = False
-    inference_steps: int = 20
-    guidance_scale: float = 15.0
-    negative_prompt: str = ""
-    solver: str = "heun"
-    bitrate: str = "320k"
-    lora_name: str = ""
-    lora_strength: float = 1.0
+    title: str = Field(default="Untitled", max_length=500, description="Song title")
+    lyrics: str = Field(default="", description="Full lyrics with section tags like [Verse], [Chorus]")
+    caption: str = Field(default="", description="Rich description of the desired sound")
+    genre: str = Field(default="", max_length=100, description="Genre (Pop, Rock, Jazz, etc.)")
+    sub_style: str = Field(default="", max_length=200, description="Sub-style or artist reference")
+    tempo: str = Field(default="120", description="Tempo in BPM as a string (e.g. '120')")
+    mood: str = Field(default="", max_length=100, description="Mood (Upbeat, Melancholic, etc.)")
+    instrumentation: str = Field(default="", description="Instrument descriptions")
+    vocal_description: str = Field(default="", description="Vocal characteristics")
+    duration: int = Field(default=180, ge=5, le=600, description="Duration in seconds (5-600)")
+    language: str = Field(default="English", description="Language for vocals")
+    key: str = Field(default="", max_length=50, description="Musical key (e.g. C major, A minor)")
+    time_signature: str = Field(default="4/4", max_length=10, description="Time signature (4/4, 3/4, 6/8)")
+    instrumental: bool = Field(default=False, description="True if no vocals")
+    inference_steps: int = Field(default=20, ge=1, le=100, description="Number of inference steps")
+    guidance_scale: float = Field(default=15.0, ge=0.0, le=50.0, description="Guidance scale for generation")
+    negative_prompt: str = Field(default="", description="What to avoid in generation")
+    solver: str = Field(default="heun", description="ODE solver to use")
+    bitrate: str = Field(default="320k", description="Output bitrate")
+    lora_name: str = Field(default="", max_length=200, description="LoRA adapter name for style transfer")
+    lora_strength: float = Field(default=1.0, ge=0.0, le=1.0, description="LoRA strength (0.0-1.0)")
 
 
 class LoRAModel(BaseModel):
@@ -245,3 +245,165 @@ class MusicChatRequest(BaseModel):
     messages: list[dict]
     language: str = "English"
     selected_config: MusicConfig | None = None
+
+
+# --- Request Models ---
+
+
+class MusicGenerateRequest(BaseModel):
+    """Request body for POST /music/generate.
+
+    Accepts either a top-level MusicConfig as the body or a JSON object
+    with a ``config`` key containing the MusicConfig. This preserves the
+    existing API contract where both shapes are valid.
+    """
+
+    config: MusicConfig = Field(
+        default_factory=MusicConfig,
+        description="Music generation configuration",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "config": {
+                        "title": "Sunset Groove",
+                        "caption": "Chill lo-fi hip hop with warm vinyl crackle",
+                        "lyrics": "[Verse]\nWalking through the sunset\n",
+                        "genre": "Lo-Fi",
+                        "tempo": "90",
+                        "duration": 180,
+                    },
+                },
+            ],
+        },
+    }
+
+
+class MusicPresetCreateRequest(BaseModel):
+    """Request body for POST /music/presets."""
+
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        description="Display name for the preset",
+    )
+    config: MusicConfig = Field(
+        default_factory=MusicConfig,
+        description="Music configuration for this preset",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "name": "Chill Lo-Fi Beat",
+                    "config": {
+                        "genre": "Lo-Fi",
+                        "tempo": "85",
+                        "mood": "Relaxed",
+                        "duration": 180,
+                    },
+                },
+            ],
+        },
+    }
+
+
+class MusicPresetUpdateRequest(BaseModel):
+    """Request body for PATCH /music/presets/{preset_id}."""
+
+    name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="New display name for the preset",
+    )
+    config: MusicConfig | None = Field(
+        default=None,
+        description="Updated music configuration",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "name": "Updated Preset Name",
+                    "config": {"genre": "Jazz", "tempo": "120"},
+                },
+            ],
+        },
+    }
+
+
+class MusicHistoryUpdateRequest(BaseModel):
+    """Request body for PATCH /music/history/{gen_id}."""
+
+    starred: bool | None = Field(
+        default=None,
+        description="Star/unstar the generation",
+    )
+    tags: list[str] | None = Field(
+        default=None,
+        max_length=20,
+        description="Tags to assign (max 20 items)",
+    )
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _validate_tag_items(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
+        for tag in v:
+            if not isinstance(tag, str):
+                raise ValueError(f"Each tag must be a string, got {type(tag).__name__}")
+            if len(tag) > 100:
+                raise ValueError(f"Tag too long ({len(tag)} chars), max 100: {tag[:50]}")
+        return v
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {"starred": True, "tags": ["favorite", "chill"]},
+            ],
+        },
+    }
+
+
+class VoiceHistoryUpdateRequest(BaseModel):
+    """Request body for PATCH /voice/history/{gen_id}.
+
+    Used when the client sends JSON (as opposed to Form parameters).
+    """
+
+    starred: bool | None = Field(
+        default=None,
+        description="Star/unstar the generation",
+    )
+    tags: list[str] | None = Field(
+        default=None,
+        max_length=20,
+        description="Tags to assign (max 20 items)",
+    )
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _validate_tag_items(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
+        for tag in v:
+            if not isinstance(tag, str):
+                raise ValueError(f"Each tag must be a string, got {type(tag).__name__}")
+            if len(tag) > 100:
+                raise ValueError(f"Tag too long ({len(tag)} chars), max 100: {tag[:50]}")
+        return v
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {"starred": True, "tags": ["podcast", "intro"]},
+            ],
+        },
+    }

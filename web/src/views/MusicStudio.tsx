@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { api } from '../api';
+import { useHealthPoll } from '../hooks';
 
 interface Props {
   aceStepRunning: boolean;
@@ -21,35 +22,18 @@ function isSecureContext(): boolean {
 
 export function MusicStudio({ aceStepRunning }: Props) {
   const [starting, setStarting] = useState(false);
-  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const health = useHealthPoll('ace-step', 5000);
   const [healthError, setHealthError] = useState<string | null>(null);
 
-  const pollHealth = useCallback(async () => {
-    if (!aceStepRunning) {
-      setHealth(null);
-      setHealthError(null);
-      return;
-    }
-    try {
-      const resp = await fetch('/api/v1/services/ace-step/health');
-      if (resp.ok) {
-        const data = await resp.json();
-        setHealth(data);
-        setHealthError(null);
-      } else {
-        setHealthError('Health check failed');
-      }
-    } catch {
-      setHealthError('Cannot reach runner');
-    }
-  }, [aceStepRunning]);
-
   useEffect(() => {
-    if (!aceStepRunning) return;
-    pollHealth();
-    const interval = setInterval(pollHealth, 5000);
-    return () => clearInterval(interval);
-  }, [aceStepRunning, pollHealth]);
+    if (!aceStepRunning) {
+      setHealthError(null);
+    } else if (!health) {
+      setHealthError('Cannot reach runner');
+    } else {
+      setHealthError(null);
+    }
+  }, [aceStepRunning, health]);
 
   async function handleStart() {
     setStarting(true);
@@ -73,7 +57,6 @@ export function MusicStudio({ aceStepRunning }: Props) {
     } catch {
       // ignore
     }
-    pollHealth();
   }
 
   if (!aceStepRunning) {
