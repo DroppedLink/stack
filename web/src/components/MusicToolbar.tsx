@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import type { MusicPreset } from '../types';
 import { api } from '../api';
+import { useToast } from './Toast';
 
 const LANGUAGES = ['English', 'Spanish', 'French', 'German', 'Japanese', 'Korean', 'Chinese', 'Portuguese', 'Italian', 'Other'];
 
@@ -11,14 +12,21 @@ interface Props {
   onManualMode: () => void;
   aceStepRunning: boolean;
   onStartAceStep: () => void;
+  showLibrary: boolean;
+  onToggleLibrary: () => void;
 }
 
-export function MusicToolbar({ language, onLanguageChange, onLoadPreset, onManualMode, aceStepRunning, onStartAceStep }: Props) {
+export function MusicToolbar({ language, onLanguageChange, onLoadPreset, onManualMode, aceStepRunning, onStartAceStep, showLibrary, onToggleLibrary }: Props) {
   const [presets, setPresets] = useState<MusicPreset[]>([]);
   const [showPresets, setShowPresets] = useState(false);
+  const { addToast } = useToast();
 
   useEffect(() => {
-    api.listMusicPresets().then(setPresets).catch(() => {});
+    api.listMusicPresets().then(setPresets).catch((e) => {
+      console.error('Failed to load presets:', e);
+      addToast('Failed to load presets.', 'error');
+      setPresets([]);
+    });
   }, []);
 
   return (
@@ -81,6 +89,17 @@ export function MusicToolbar({ language, onLanguageChange, onLoadPreset, onManua
           className="rounded px-3 py-1 text-xs text-gray-400 hover:text-gray-200 hover:bg-gray-800 transition-colors border border-gray-800"
         >
           Manual Mode
+        </button>
+
+        <button
+          onClick={onToggleLibrary}
+          className={`rounded px-3 py-1 text-xs transition-colors border ${
+            showLibrary
+              ? 'border-violet-500 bg-violet-500/10 text-violet-300'
+              : 'border-gray-800 text-gray-400 hover:text-gray-200 hover:bg-gray-800'
+          }`}
+        >
+          Library
         </button>
       </div>
     </div>

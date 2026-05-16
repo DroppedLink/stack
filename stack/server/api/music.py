@@ -1,18 +1,20 @@
 import asyncio
+import ipaddress
 import json
 import logging
 import re
 import shutil
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import FileResponse, StreamingResponse
 
 from stack.config import StackConfig
 from stack.core.supervisor import Supervisor
 from stack.database import Database
-from stack.models import MusicChatRequest, MusicConfig, MusicPreset, MusicGeneration
+from stack.models import MusicChatRequest, MusicConfig, MusicPreset, MusicGeneration, LoRAModel
 from stack.server.api.services import _get_service_endpoint
 
 logger = logging.getLogger("stack.music")
@@ -23,35 +25,83 @@ _supervisor: Supervisor | None = None
 _config: StackConfig | None = None
 _db: Database | None = None
 
-_LLM_BASE = "http://127.0.0.1:8000"
+_running_generations: set[asyncio.Task] = set()
+_MAX_CONCURRENT_GENERATIONS = 2
+
 _MODEL_NAME = "Intel/Qwen3.5-122B-A10B-int4-AutoRound"
 
-SYSTEM_PROMPT = """You are a music production assistant. You help users create songs by translating their requests into structured music configurations.
+
+def _get_llm_base() -> str:
+    """Return the LLM base URL. Prefers the internal Stack proxy."""
+    return "http://127.0.0.1:8080/api/v1/llm"
+
+SYSTEM_PROMPT = """You are a music production assistant. You help users create songs by having a conversation to understand their vision, then translating it into a structured music configuration.
 
 You have access to tools for looking up lyrics and artist information online.
 
-When you have enough information to create a song configuration, output it as a tagged JSON block:
+## Conversation Flow
+
+DO NOT rush to output a config. Instead, have a natural conversation:
+
+1. When the user first describes what they want, acknowledge their idea enthusiastically
+2. Ask 1-2 clarifying questions to fill in gaps. Good questions include:
+   - "What mood or energy are you going for?"
+   - "Should it have vocals or be instrumental?"
+   - "Any reference artists or songs I should channel?"
+   - "What's the tempo feel — slow/ballad, mid-tempo, or upbeat/danceable?"
+   - "What instruments should be front and center?"
+   - "How long should the song be?"
+   - "What language should the lyrics be in?"
+3. If they mention a specific song or artist, use web_search to look up details and lyrics
+4. Only output the config once you have enough detail to make it great. Signs you're ready:
+   - You know the genre/mood/instrumentation
+   - You know if it's vocal or instrumental
+   - You know the general tempo and energy
+   - If vocal: you have or can write appropriate lyrics
+5. If the user says something like "just make it" or "that's enough" or "sounds good", generate the config immediately
+
+## Output Format
+
+When ready, output a tagged JSON block:
 <<CONFIG>>
 {
   "title": "Song Title",
-  "lyrics": "full lyrics here...",
+  "caption": "A rich description of the desired sound including vocal characteristics",
+  "lyrics": "full lyrics with [Verse], [Chorus], [Bridge] tags...",
   "genre": "Pop",
   "sub_style": "Taylor Swift",
   "tempo": "120",
   "mood": "Upbeat",
-  "instrumentation": "Acoustic guitar, soft drums",
+  "instrumentation": "Acoustic guitar, soft drums, synth pads",
+  "vocal_description": "Female vocalist with breathy, intimate delivery",
   "duration": 180,
-  "language": "English"
+  "language": "English",
+  "key": "C major",
+  "time_signature": "4/4",
+  "instrumental": false,
+  "negative_prompt": ""
 }
 <<END>>
 
-Rules:
+## Rules
 - Always respond in English
-- Output exactly one <<CONFIG>>...<<END>> block when ready
+- Output exactly one <<CONFIG>>...<<END>> block when ready, NOT before
 - If the user provides a reference song or artist, look up details online
 - Be creative with instrumentation and mood suggestions
-- Include complete lyrics in the config
-- Tempo should be a number string (60-200 BPM)"""
+- Include complete lyrics in the config with section tags ([Intro], [Verse 1], [Chorus], [Bridge], [Outro], [Drop])
+- Tempo should be a number string (60-200 BPM)
+- The "caption" field is the most important creative input — describe the overall sound vividly including:
+  - Vocal characteristics: gender, tone (breathy, powerful, raspy, smooth), style (belt, falsetto, spoken)
+  - Number of singers (solo, duet, group harmonies, choir)
+  - Production style (lo-fi, polished, live, stadium, bedroom)
+  - Era/decade references when relevant (80s synths, 60s motown, modern trap)
+- The "vocal_description" field should describe the singer(s) specifically
+- Set "instrumental" to true if no vocals are wanted
+- "key" should be a musical key like "C major", "A minor", "F# minor", or empty for auto
+- "time_signature" should be "4/4", "3/4", "6/8", or empty for auto
+- Use "negative_prompt" to describe what to AVOID (e.g. "distorted guitars, aggressive vocals")
+- Duration in seconds (10-600), typical songs are 120-240
+- You can use "lora_name" to apply a style model (LoRA adapter) for specific musical styles. Set it to the LoRA name and optionally adjust "lora_strength" (0.0-1.0, default 1.0). When suggesting a LoRA, explain what style it adds."""
 
 
 def init_music(supervisor: Supervisor, config: StackConfig, db: Database):
@@ -59,6 +109,56 @@ def init_music(supervisor: Supervisor, config: StackConfig, db: Database):
     _supervisor = supervisor
     _config = config
     _db = db
+
+
+# --- LoRA Models ---
+
+
+_LORA_BASE_CANDIDATES = [
+    Path.home() / "apps" / "ACE-Step-1.5",
+    Path.home() / "ACE-Step-1.5",
+]
+
+
+def _find_lora_dir() -> Path | None:
+    for candidate in _LORA_BASE_CANDIDATES:
+        loras = candidate / "loras"
+        if loras.is_dir():
+            return loras
+    return None
+
+
+@router.get("/music/loras")
+async def list_loras():
+    lora_dir = _find_lora_dir()
+    if not lora_dir:
+        return []
+    results = []
+    for d in sorted(lora_dir.iterdir()):
+        if not d.is_dir():
+            continue
+        has_config = (d / "adapter_config.json").exists()
+        has_weights = (d / "adapter_model.safetensors").exists() or (d / "pytorch_lora_weights.safetensors").exists()
+        if not has_config or not has_weights:
+            continue
+        weights_path = d / "adapter_model.safetensors" if (d / "adapter_model.safetensors").exists() else d / "pytorch_lora_weights.safetensors"
+        meta = {}
+        meta_path = d / "meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text())
+            except json.JSONDecodeError:
+                pass
+        model_size = weights_path.stat().st_size / (1024 * 1024)
+        results.append(LoRAModel(
+            name=d.name,
+            display_name=meta.get("display_name", d.name),
+            trigger_words=meta.get("trigger_words", ""),
+            strength=meta.get("recommended_strength", 1.0),
+            size_mb=round(model_size, 1),
+            description=meta.get("description", ""),
+        ))
+    return results
 
 
 # --- Presets ---
@@ -113,11 +213,15 @@ async def generate_music(data: dict):
 
     generation = await _db.save_music_generation(config)
 
-    prompt = _build_acestep_prompt(config)
     gen_dir = Path("generations")
     gen_dir.mkdir(exist_ok=True)
 
-    asyncio.create_task(_run_generation(generation.id, prompt, gen_dir, endpoint))
+    if len(_running_generations) >= _MAX_CONCURRENT_GENERATIONS:
+        raise HTTPException(429, "Generation already in progress, please wait")
+
+    task = asyncio.create_task(_run_generation(generation.id, config, gen_dir, endpoint))
+    _running_generations.add(task)
+    task.add_done_callback(_running_generations.discard)
 
     return {"status": "started", "id": generation.id}
 
@@ -140,73 +244,231 @@ async def get_generation_audio(gen_id: str):
     path = Path(gen.audio_path)
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
-    return FileResponse(str(path), media_type="audio/wav", filename=path.name)
+    return FileResponse(str(path), media_type="audio/mpeg", filename=path.name)
 
 
-def _build_acestep_prompt(config: MusicConfig) -> str:
+def _build_acestep_caption(config: MusicConfig) -> str:
+    if config.caption:
+        return config.caption
     parts = []
     if config.genre:
-        parts.append(f"Genre: {config.genre}")
+        parts.append(config.genre)
     if config.sub_style:
-        parts.append(f"Style: {config.sub_style}")
+        parts.append(f"in the style of {config.sub_style}")
     if config.mood:
-        parts.append(f"Mood: {config.mood}")
+        parts.append(f"{config.mood} mood")
     if config.instrumentation:
-        parts.append(f"Instruments: {config.instrumentation}")
-    if config.tempo:
-        parts.append(f"Tempo: {config.tempo} BPM")
-    if config.lyrics:
-        parts.append(f"Lyrics:\n{config.lyrics}")
-    return "\n".join(parts)
+        parts.append(f"featuring {config.instrumentation}")
+    if config.vocal_description:
+        parts.append(f"with {config.vocal_description}")
+    return ", ".join(parts) if parts else "Pop music"
 
 
-async def _run_generation(gen_id: str, prompt: str, gen_dir: Path, acestep_base: str):
-    """Run ACE-Step generation in background via Gradio API."""
+async def _run_generation(gen_id: str, config: MusicConfig, gen_dir: Path, acestep_base: str):
+    """Run ACE-Step generation in background via the runner's /generate endpoint."""
+    try:
+        await asyncio.wait_for(
+            _run_generation_inner(gen_id, config, gen_dir, acestep_base),
+            timeout=600,
+        )
+    except asyncio.TimeoutError:
+        logger.error("Music generation timed out for %s", gen_id)
+        await _db.update_music_generation_status(gen_id, "failed")
+    except Exception as e:
+        logger.error("Music generation failed for %s: %s", gen_id, e)
+        await _db.update_music_generation_status(gen_id, "failed")
+
+
+async def _run_generation_inner(gen_id: str, config: MusicConfig, gen_dir: Path, acestep_base: str):
+    """Inner generation logic, called with a timeout wrapper."""
     try:
         await _db.update_music_generation_status(gen_id, "generating")
 
+        caption = _build_acestep_caption(config)
+        bpm = int(config.tempo) if config.tempo.isdigit() else 120
+        duration = max(10, min(config.duration, 600)) if config.duration else 180
+
+        lang_map = {
+            "English": "en", "Spanish": "es", "French": "fr", "German": "de",
+            "Japanese": "ja", "Korean": "ko", "Chinese": "zh", "Portuguese": "pt",
+            "Italian": "it", "Russian": "ru", "Arabic": "ar", "Hindi": "hi",
+            "Turkish": "tr", "Thai": "th", "Vietnamese": "vi", "Indonesian": "id",
+            "Dutch": "nl", "Polish": "pl", "Swedish": "sv", "Czech": "cs",
+        }
+        vocal_lang = lang_map.get(config.language, "unknown")
+
+        if config.instrumental:
+            lyrics = "[Instrumental]"
+        else:
+            lyrics = config.lyrics or ""
+
+        key_map = {"4/4": "4", "3/4": "3", "6/8": "6", "2/4": "2"}
+
         async with httpx.AsyncClient(timeout=600) as client:
             resp = await client.post(
-                f"{acestep_base}/gradio_api/call/generate_music",
-                json={"data": [prompt, "", 42, 1, 30]},
-                timeout=60,
+                f"{acestep_base}/generate",
+                json={
+                    "caption": caption,
+                    "lyrics": lyrics,
+                    "bpm": bpm,
+                    "duration": duration,
+                    "language": vocal_lang,
+                    "batch_size": 1,
+                    "key": config.key,
+                    "time_signature": key_map.get(config.time_signature, config.time_signature.replace("/", "") if config.time_signature else ""),
+                    "inference_steps": config.inference_steps,
+                    "guidance_scale": config.guidance_scale,
+                    "negative_prompt": config.negative_prompt,
+                    "solver": config.solver,
+                    "bitrate": config.bitrate,
+                    "lora_name": config.lora_name,
+                    "lora_strength": config.lora_strength,
+                },
+                timeout=600,
             )
-            body = resp.json()
-            event_id = body.get("event_id")
 
-            if not event_id:
+            if resp.status_code != 200:
+                logger.error("ACE-Step runner returned %d for %s: %s", resp.status_code, gen_id, resp.text[:200])
                 await _db.update_music_generation_status(gen_id, "failed")
                 return
 
-            output_path = gen_dir / f"{gen_id}.wav"
-            async with client.stream(
-                "GET",
-                f"{acestep_base}/gradio_api/call/generate_music/{event_id}",
-                timeout=600,
-            ) as stream:
-                async for line in stream.aiter_lines():
-                    line = line.strip()
-                    if line.startswith("data: "):
-                        try:
-                            payload = json.loads(line[6:])
-                            if isinstance(payload, list) and len(payload) > 0:
-                                result = payload[0]
-                                if isinstance(result, dict) and "url" in result:
-                                    src_path = result["url"].lstrip("/").replace("file=", "")
-                                    if Path(src_path).exists():
-                                        shutil.copy2(src_path, output_path)
-                                        await _db.update_music_generation_status(
-                                            gen_id, "completed", str(output_path)
-                                        )
-                                        return
-                        except (json.JSONDecodeError, IndexError):
-                            pass
+            body = resp.json()
+            files = body.get("files", [])
 
-            await _db.update_music_generation_status(gen_id, "failed")
+            if not files:
+                logger.error("No files in ACE-Step response for %s", gen_id)
+                await _db.update_music_generation_status(gen_id, "failed")
+                return
+
+            src_path = Path(files[0])
+            if not src_path.exists():
+                logger.error("Output file not found: %s", src_path)
+                await _db.update_music_generation_status(gen_id, "failed")
+                return
+
+            output_path = gen_dir / f"{gen_id}.mp3"
+            shutil.copy2(str(src_path), output_path)
+            await _db.update_music_generation_status(gen_id, "completed", str(output_path))
 
     except Exception as e:
         logger.error("Music generation failed for %s: %s", gen_id, e)
         await _db.update_music_generation_status(gen_id, "failed")
+
+
+# --- History ---
+
+
+@router.get("/music/history")
+async def list_history(starred: bool | None = Query(None)):
+    return await _db.list_music_generations(starred_only=bool(starred))
+
+
+@router.patch("/music/history/{gen_id}")
+async def update_history(gen_id: str, data: dict):
+    gen = await _db.get_music_generation(gen_id)
+    if not gen:
+        raise HTTPException(404, "Generation not found")
+    await _db.update_music_generation(
+        gen_id,
+        starred=data.get("starred"),
+        tags=data.get("tags"),
+    )
+    return {"status": "ok"}
+
+
+@router.delete("/music/history/{gen_id}")
+async def delete_history(gen_id: str):
+    gen = await _db.get_music_generation(gen_id)
+    if not gen:
+        raise HTTPException(404, "Generation not found")
+    if gen.audio_path:
+        p = Path(gen.audio_path)
+        if p.exists():
+            p.unlink()
+    await _db.delete_music_generation(gen_id)
+    return {"status": "ok"}
+
+
+# --- Samples ---
+
+_SAMPLES_DIR = Path(__file__).resolve().parent.parent.parent.parent / "samples"
+
+
+def _samples_manifest_path() -> Path:
+    return _SAMPLES_DIR / "manifest.json"
+
+
+def _load_samples_manifest() -> list[dict]:
+    p = _samples_manifest_path()
+    if p.exists():
+        return json.loads(p.read_text())
+    return []
+
+
+def _save_samples_manifest(samples: list[dict]):
+    _SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+    _samples_manifest_path().write_text(json.dumps(samples, indent=2))
+
+
+@router.get("/music/samples")
+async def list_samples():
+    return _load_samples_manifest()
+
+
+@router.post("/music/samples")
+async def upload_sample(name: str = Form(...), audio: UploadFile = File(...)):
+    _SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+    import uuid as _uuid
+    sample_id = _uuid.uuid4()[:8]
+    ext = Path(audio.filename or "audio.mp3").suffix or ".mp3"
+    filename = f"{sample_id}{ext}"
+    dest = _SAMPLES_DIR / filename
+    content = await audio.read()
+    temp_dest = dest.with_suffix(dest.suffix + ".tmp")
+    try:
+        temp_dest.write_bytes(content)
+        temp_dest.replace(dest)  # atomic rename
+    except Exception:
+        temp_dest.unlink(missing_ok=True)
+        raise
+
+    from datetime import datetime, timezone
+    sample = {
+        "id": sample_id,
+        "name": name,
+        "filename": filename,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    manifest = _load_samples_manifest()
+    manifest.append(sample)
+    _save_samples_manifest(manifest)
+    return {"status": "ok", "sample": sample}
+
+
+@router.get("/music/samples/{sample_id}/audio")
+async def get_sample_audio(sample_id: str):
+    manifest = _load_samples_manifest()
+    sample = next((s for s in manifest if s["id"] == sample_id), None)
+    if not sample:
+        raise HTTPException(404, "Sample not found")
+    path = _SAMPLES_DIR / sample["filename"]
+    if not path.exists():
+        raise HTTPException(404, "Audio file not found")
+    return FileResponse(str(path), media_type="audio/mpeg", filename=sample["filename"])
+
+
+@router.delete("/music/samples/{sample_id}")
+async def delete_sample(sample_id: str):
+    manifest = _load_samples_manifest()
+    sample = next((s for s in manifest if s["id"] == sample_id), None)
+    if not sample:
+        raise HTTPException(404, "Sample not found")
+    path = _SAMPLES_DIR / sample["filename"]
+    if path.exists():
+        path.unlink()
+    manifest = [s for s in manifest if s["id"] != sample_id]
+    _save_samples_manifest(manifest)
+    return {"status": "ok"}
 
 
 # --- LLM Chat with Tools ---
@@ -218,6 +480,21 @@ async def music_chat(request: MusicChatRequest):
     system = SYSTEM_PROMPT.replace("Always respond in English", f"Always respond in {request.language}")
 
     messages = [{"role": "system", "content": system}]
+
+    # Inject available LoRA style models
+    lora_dir = _find_lora_dir()
+    if lora_dir:
+        available_loras = await list_loras()
+        if available_loras:
+            lora_info = "\n".join(
+                f"- {l.name}: {l.display_name} — {l.description or 'Style model'}"
+                f"{' (trigger: ' + l.trigger_words + ')' if l.trigger_words else ''}"
+                for l in available_loras
+            )
+            messages.append({
+                "role": "system",
+                "content": f"Available style models (LoRA adapters):\n{lora_info}\n\nYou can recommend these when the user's genre/style matches. Include lora_name and lora_strength in the config JSON when appropriate.",
+            })
 
     if request.selected_config:
         config_context = f"""Current selected config:
@@ -261,9 +538,12 @@ The user is editing this config. Modify it based on their request and output an 
     ]
 
     async def generate():
+        llm_base = _get_llm_base()
         async with httpx.AsyncClient(timeout=300) as client:
-            resp = await client.post(
-                f"{_LLM_BASE}/v1/chat/completions",
+            # First pass: stream from LLM, collect tool calls, yield content chunks
+            req = client.build_request(
+                "POST",
+                f"{llm_base}/v1/chat/completions",
                 json={
                     "model": _MODEL_NAME,
                     "messages": messages,
@@ -272,39 +552,52 @@ The user is editing this config. Modify it based on their request and output an 
                 },
                 timeout=300,
             )
+            resp = await client.send(req, stream=True)
 
-            tool_calls = {}
-            current_content = []
+            tool_calls: dict[int, dict] = {}
+            collected_content: list[str] = []
+            buffer = ""
 
-            async for line in resp.aiter_lines():
-                line = line.strip()
-                if not line or not line.startswith("data: "):
-                    continue
-                payload = line[6:]
-                if payload == "[DONE]":
-                    break
-                try:
-                    parsed = json.loads(payload)
-                    delta = parsed.get("choices", [{}])[0].get("delta", {})
-                    if delta.get("content"):
-                        current_content.append(delta["content"])
-                    if delta.get("tool_calls"):
-                        for tc in delta["tool_calls"]:
-                            idx = tc.get("index", 0)
-                            if idx not in tool_calls:
-                                tool_calls[idx] = {"id": "", "name": "", "arguments": ""}
-                            if tc.get("id"):
-                                tool_calls[idx]["id"] = tc["id"]
-                            if tc.get("function", {}).get("name"):
-                                tool_calls[idx]["name"] += tc["function"]["name"]
-                            if tc.get("function", {}).get("arguments"):
-                                tool_calls[idx]["arguments"] += tc["function"]["arguments"]
-                except json.JSONDecodeError:
-                    pass
+            async for chunk in resp.aiter_bytes():
+                # Parse SSE lines from raw bytes
+                text = chunk.decode(errors="replace")
+                buffer += text
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    line = line.strip()
+                    if not line or not line.startswith("data: "):
+                        continue
+                    payload = line[6:]
+                    if payload == "[DONE]":
+                        continue
+                    try:
+                        parsed = json.loads(payload)
+                        delta = parsed.get("choices", [{}])[0].get("delta", {})
+                        if delta.get("content"):
+                            collected_content.append(delta["content"])
+                        if delta.get("tool_calls"):
+                            for tc in delta["tool_calls"]:
+                                idx = tc.get("index", 0)
+                                if idx not in tool_calls:
+                                    tool_calls[idx] = {"id": "", "name": "", "arguments": ""}
+                                if tc.get("id"):
+                                    tool_calls[idx]["id"] = tc["id"]
+                                if tc.get("function", {}).get("name"):
+                                    tool_calls[idx]["name"] += tc["function"]["name"]
+                                if tc.get("function", {}).get("arguments"):
+                                    tool_calls[idx]["arguments"] += tc["function"]["arguments"]
+                    except (json.JSONDecodeError, IndexError):
+                        pass
 
-            content_so_far = "".join(current_content)
+                # If no tool calls so far, yield the raw chunk through to client
+                if not tool_calls:
+                    yield chunk
 
+            await resp.aclose()
+
+            # If tool calls were made, execute them and get final response
             if tool_calls:
+                content_so_far = "".join(collected_content)
                 assistant_msg = {"role": "assistant", "content": content_so_far or None}
                 assistant_msg["tool_calls"] = [
                     {
@@ -327,22 +620,26 @@ The user is editing this config. Modify it based on their request and output an 
                         "content": result,
                     })
 
-                resp2 = await client.post(
-                    f"{_LLM_BASE}/v1/chat/completions",
-                    json={
-                        "model": _MODEL_NAME,
-                        "messages": messages,
-                        "stream": True,
-                    },
-                    timeout=300,
+                # Second pass: stream the follow-up response directly
+                resp2 = await client.send(
+                    client.build_request(
+                        "POST",
+                        f"{llm_base}/v1/chat/completions",
+                        json={
+                            "model": _MODEL_NAME,
+                            "messages": messages,
+                            "stream": True,
+                        },
+                        timeout=300,
+                    ),
+                    stream=True,
                 )
                 async for chunk in resp2.aiter_bytes():
                     yield chunk
-            else:
-                yield "data: " + json.dumps({
-                    "choices": [{"delta": {"content": content_so_far}}]
-                }) + "\n\n"
-                yield "data: [DONE]\n\n"
+                await resp2.aclose()
+            elif not collected_content:
+                # No content and no tool calls — yield [DONE]
+                yield b"data: [DONE]\n\n"
 
     return StreamingResponse(
         generate(),
@@ -363,6 +660,37 @@ async def _execute_tool(name: str, arguments_json: str) -> str:
     return f"Unknown tool: {name}"
 
 
+_BLOCKED_NETWORKS = [
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("169.254.0.0/16"),
+]
+
+
+def _is_private_url(url: str) -> bool:
+    """Check if a URL targets an internal/private network (SSRF protection)."""
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        if not hostname:
+            return True
+        if hostname.lower() in ("localhost", "localhost.localdomain"):
+            return True
+        import socket
+        resolved = socket.getaddrinfo(hostname, parsed.port or 80, proto=socket.IPPROTO_TCP)
+        for family, _type, _proto, _canon, sockaddr in resolved:
+            addr = ipaddress.ip_address(sockaddr[0])
+            for network in _BLOCKED_NETWORKS:
+                if addr in network:
+                    return True
+    except (socket.gaierror, ValueError, OSError):
+        return True  # unresolvable or invalid → block
+    return False
+
+
 async def _tool_web_search(query: str) -> str:
     async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
         try:
@@ -380,6 +708,8 @@ async def _tool_web_search(query: str) -> str:
 
 
 async def _tool_web_scrape(url: str, selector: str | None = None) -> str:
+    if _is_private_url(url):
+        return "Error: URL targets a private/internal network"
     async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
         try:
             resp = await client.get(

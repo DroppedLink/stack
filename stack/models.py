@@ -178,13 +178,34 @@ class RequestLogEntry(BaseModel):
 class MusicConfig(BaseModel):
     title: str = "Untitled"
     lyrics: str = ""
+    caption: str = ""
     genre: str = ""
     sub_style: str = ""
     tempo: str = "120"
     mood: str = ""
     instrumentation: str = ""
+    vocal_description: str = ""
     duration: int = 180
     language: str = "English"
+    key: str = ""
+    time_signature: str = "4/4"
+    instrumental: bool = False
+    inference_steps: int = 20
+    guidance_scale: float = 15.0
+    negative_prompt: str = ""
+    solver: str = "heun"
+    bitrate: str = "320k"
+    lora_name: str = ""
+    lora_strength: float = 1.0
+
+
+class LoRAModel(BaseModel):
+    name: str
+    display_name: str
+    trigger_words: str
+    strength: float
+    size_mb: float
+    description: str
 
 
 class MusicPreset(BaseModel):
@@ -203,6 +224,21 @@ class MusicGeneration(BaseModel):
     created_at: str = ""
     starred: bool = False
     tags: list[str] = []
+
+
+class ServiceHealthCheck(BaseModel):
+    id: str
+    name: str
+    status: str  # "running" | "stopped" | "error"
+    healthy: bool | None = None
+    latency_ms: float | None = None
+    error: str | None = None
+
+
+class SystemHealthResponse(BaseModel):
+    status: str  # "healthy" | "degraded" | "unhealthy"
+    services: list[ServiceHealthCheck]
+    timestamp: str
 
 
 class MusicChatRequest(BaseModel):

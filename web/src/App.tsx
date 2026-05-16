@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { ModelInfo } from './types';
 import { api } from './api';
 import { useWebSocket } from './hooks';
+import { ToastProvider, useToast } from './components/Toast';
 import { Overview } from './views/Overview';
 import { ModelCatalog } from './views/ModelCatalog';
 import { ModelDetail } from './views/ModelDetail';
@@ -26,12 +27,13 @@ const navItems: { key: View; label: string }[] = [
   { key: 'help', label: 'Help' },
 ];
 
-export default function App() {
+function AppContent() {
   const [view, setView] = useState<View>('overview');
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [selectedModel, setSelectedModel] = useState<ModelInfo | null>(null);
   const [manualMode, setManualMode] = useState(false);
-  const { status } = useWebSocket('/ws');
+  const { status, connectionState } = useWebSocket('/ws');
+  const { addToast } = useToast();
 
   const refreshModels = useCallback(async () => {
     try {
@@ -50,7 +52,7 @@ export default function App() {
     try {
       await api.startModel(id);
     } catch (e: any) {
-      alert(e?.detail?.message || 'Failed to start model');
+      addToast(e?.detail?.message || 'Failed to start model', 'error');
     }
     refreshModels();
   }
@@ -104,7 +106,15 @@ export default function App() {
               {runningCount} running
             </span>
           </span>
-          <div className={`h-2 w-2 rounded-full ${status ? 'bg-emerald-400' : 'bg-gray-600 animate-pulse'}`} title={status ? 'Connected' : 'Connecting...'} />
+          {(() => {
+            const dotStyles: Record<string, { color: string; title: string }> = {
+              connected: { color: 'bg-emerald-400', title: 'Connected' },
+              connecting: { color: 'bg-amber-400 animate-pulse', title: 'Connecting...' },
+              disconnected: { color: 'bg-red-500', title: 'Disconnected' },
+            };
+            const style = dotStyles[connectionState] ?? dotStyles.disconnected;
+            return <div className={`h-2 w-2 rounded-full ${style.color}`} title={style.title} />;
+          })()}
         </div>
       </header>
 
@@ -164,5 +174,13 @@ export default function App() {
         </button>
       )}
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <AppContent />
+    </ToastProvider>
   );
 }

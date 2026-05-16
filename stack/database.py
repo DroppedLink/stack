@@ -115,16 +115,60 @@ class Database:
         self._conn: aiosqlite.Connection | None = None
 
     async def connect(self):
-        self._conn = await aiosqlite.connect(self.db_path)
-        self._conn.row_factory = aiosqlite.Row
-        await self._conn.execute("PRAGMA journal_mode=WAL")
-        await self._conn.execute(CREATE_TABLE)
-        await self._conn.execute(CREATE_GENERATION_HISTORY)
-        await self._conn.execute(CREATE_PRONUNCIATION_DICT)
-        await self._conn.execute(CREATE_AMBIENT_TRACKS)
-        await self._conn.execute(CREATE_MUSIC_PRESETS)
-        await self._conn.execute(CREATE_MUSIC_HISTORY)
-        await self._conn.commit()
+        try:
+            self._conn = await aiosqlite.connect(self.db_path)
+            self._conn.row_factory = aiosqlite.Row
+            await self._conn.execute("PRAGMA journal_mode=WAL")
+            await self._conn.execute(CREATE_TABLE)
+            await self._conn.execute(CREATE_GENERATION_HISTORY)
+            await self._conn.execute(CREATE_PRONUNCIATION_DICT)
+            await self._conn.execute(CREATE_AMBIENT_TRACKS)
+            await self._conn.execute(CREATE_MUSIC_PRESETS)
+            await self._conn.execute(CREATE_MUSIC_HISTORY)
+            # Migrate music_history: add columns added after initial schema
+            for col, ddl in [
+                ("caption", "TEXT DEFAULT ''"),
+                ("vocal_description", "TEXT DEFAULT ''"),
+                ("key", "TEXT DEFAULT ''"),
+                ("time_signature", "TEXT DEFAULT '4/4'"),
+                ("instrumental", "INTEGER DEFAULT 0"),
+                ("inference_steps", "INTEGER DEFAULT 20"),
+                ("guidance_scale", "REAL DEFAULT 15.0"),
+                ("negative_prompt", "TEXT DEFAULT ''"),
+                ("solver", "TEXT DEFAULT 'heun'"),
+                ("bitrate", "TEXT DEFAULT '320k'"),
+                ("lora_name", "TEXT DEFAULT ''"),
+                ("lora_strength", "REAL DEFAULT 1.0"),
+            ]:
+                try:
+                    await self._conn.execute(f"ALTER TABLE music_history ADD COLUMN {col} {ddl}")
+                except aiosqlite.OperationalError:
+                    pass  # column already exists
+            # Same for music_presets
+            for col, ddl in [
+                ("caption", "TEXT DEFAULT ''"),
+                ("vocal_description", "TEXT DEFAULT ''"),
+                ("key", "TEXT DEFAULT ''"),
+                ("time_signature", "TEXT DEFAULT '4/4'"),
+                ("instrumental", "INTEGER DEFAULT 0"),
+                ("inference_steps", "INTEGER DEFAULT 20"),
+                ("guidance_scale", "REAL DEFAULT 15.0"),
+                ("negative_prompt", "TEXT DEFAULT ''"),
+                ("solver", "TEXT DEFAULT 'heun'"),
+                ("bitrate", "TEXT DEFAULT '320k'"),
+                ("lora_name", "TEXT DEFAULT ''"),
+                ("lora_strength", "REAL DEFAULT 1.0"),
+            ]:
+                try:
+                    await self._conn.execute(f"ALTER TABLE music_presets ADD COLUMN {col} {ddl}")
+                except aiosqlite.OperationalError:
+                    pass
+            await self._conn.commit()
+        except Exception:
+            if self._conn:
+                await self._conn.close()
+                self._conn = None
+            raise
 
     async def close(self):
         if self._conn:
@@ -245,17 +289,21 @@ class Database:
         await self._conn.commit()
 
     async def update_generation(self, gen_id: str, starred: bool | None = None, tags: list[str] | None = None):
+        updates = []
+        params = []
         if starred is not None:
-            await self._conn.execute(
-                "UPDATE generation_history SET starred = ? WHERE id = ?",
-                (int(starred), gen_id),
-            )
+            updates.append("starred = ?")
+            params.append(int(starred))
         if tags is not None:
+            updates.append("tags = ?")
+            params.append(json.dumps(tags))
+        if updates:
+            params.append(gen_id)
             await self._conn.execute(
-                "UPDATE generation_history SET tags = ? WHERE id = ?",
-                (json.dumps(tags), gen_id),
+                f"UPDATE generation_history SET {', '.join(updates)} WHERE id = ?",
+                params,
             )
-        await self._conn.commit()
+            await self._conn.commit()
 
     @staticmethod
     def _row_to_generation(row) -> GenerationRecord:
@@ -391,11 +439,20 @@ class Database:
         await self._conn.execute(
             """INSERT INTO music_presets
                (id, name, title, lyrics, genre, sub_style, tempo, mood,
-                instrumentation, duration, language, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                instrumentation, duration, language, created_at, updated_at,
+                caption, vocal_description, key, time_signature, instrumental,
+                inference_steps, guidance_scale, negative_prompt, solver, bitrate,
+                lora_name, lora_strength)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (preset_id, name, config.title, config.lyrics, config.genre,
              config.sub_style, config.tempo, config.mood, config.instrumentation,
-             config.duration, config.language, now, now),
+             config.duration, config.language, now, now,
+             config.caption, config.vocal_description, config.key,
+             config.time_signature, int(config.instrumental),
+             config.inference_steps, config.guidance_scale, config.negative_prompt,
+             config.solver, config.bitrate,
+             config.lora_name, config.lora_strength),
         )
         await self._conn.commit()
         return MusicPreset(id=preset_id, name=name, config=config, created_at=now, updated_at=now)
@@ -426,11 +483,21 @@ class Database:
             await self._conn.execute(
                 """UPDATE music_presets
                    SET title=?, lyrics=?, genre=?, sub_style=?, tempo=?,
-                       mood=?, instrumentation=?, duration=?, language=?, updated_at=?
+                       mood=?, instrumentation=?, duration=?, language=?, updated_at=?,
+                       caption=?, vocal_description=?, key=?, time_signature=?,
+                       instrumental=?, inference_steps=?, guidance_scale=?,
+                       negative_prompt=?, solver=?, bitrate=?,
+                       lora_name=?, lora_strength=?
                    WHERE id = ?""",
                 (config.title, config.lyrics, config.genre, config.sub_style,
                  config.tempo, config.mood, config.instrumentation, config.duration,
-                 config.language, now, preset_id),
+                 config.language, now,
+                 config.caption, config.vocal_description, config.key,
+                 config.time_signature, int(config.instrumental),
+                 config.inference_steps, config.guidance_scale, config.negative_prompt,
+                 config.solver, config.bitrate,
+                 config.lora_name, config.lora_strength,
+                 preset_id),
             )
         await self._conn.commit()
         return await self.get_music_preset(preset_id)
@@ -444,19 +511,32 @@ class Database:
     @staticmethod
     def _row_to_music_preset(row) -> "MusicPreset":
         from stack.models import MusicPreset, MusicConfig
+        keys = row.keys()
         return MusicPreset(
             id=row["id"],
             name=row["name"],
             config=MusicConfig(
                 title=row["title"] or "",
                 lyrics=row["lyrics"] or "",
+                caption=row["caption"] if "caption" in keys else "",
                 genre=row["genre"] or "",
                 sub_style=row["sub_style"] or "",
                 tempo=row["tempo"] or "120",
                 mood=row["mood"] or "",
                 instrumentation=row["instrumentation"] or "",
+                vocal_description=row["vocal_description"] if "vocal_description" in keys else "",
                 duration=row["duration"] or 180,
                 language=row["language"] or "English",
+                key=row["key"] if "key" in keys else "",
+                time_signature=row["time_signature"] if "time_signature" in keys else "4/4",
+                instrumental=bool(row["instrumental"]) if "instrumental" in keys else False,
+                inference_steps=row["inference_steps"] if "inference_steps" in keys else 20,
+                guidance_scale=row["guidance_scale"] if "guidance_scale" in keys else 15.0,
+                negative_prompt=row["negative_prompt"] if "negative_prompt" in keys else "",
+                solver=row["solver"] if "solver" in keys else "heun",
+                bitrate=row["bitrate"] if "bitrate" in keys else "320k",
+                lora_name=row["lora_name"] if "lora_name" in keys else "",
+                lora_strength=row["lora_strength"] if "lora_strength" in keys else 1.0,
             ),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -470,12 +550,23 @@ class Database:
         now = datetime.now(timezone.utc).isoformat()
         await self._conn.execute(
             """INSERT INTO music_history
-               (id, title, lyrics, genre, sub_style, tempo, mood,
-                instrumentation, duration, language, status, created_at, starred, tags)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, '[]')""",
-            (gen_id, config.title, config.lyrics, config.genre, config.sub_style,
-             config.tempo, config.mood, config.instrumentation, config.duration,
-             config.language, now),
+               (id, title, lyrics, caption, genre, sub_style, tempo, mood,
+                instrumentation, vocal_description, duration, language,
+                key, time_signature, instrumental,
+                inference_steps, guidance_scale, negative_prompt,
+                solver, bitrate, lora_name, lora_strength,
+                status, created_at, starred, tags)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                'pending', ?, 0, '[]')""",
+            (gen_id, config.title, config.lyrics, config.caption,
+             config.genre, config.sub_style, config.tempo, config.mood,
+             config.instrumentation, config.vocal_description,
+             config.duration, config.language,
+             config.key, config.time_signature, int(config.instrumental),
+             config.inference_steps, config.guidance_scale, config.negative_prompt,
+             config.solver, config.bitrate,
+             config.lora_name, config.lora_strength,
+             now),
         )
         await self._conn.commit()
         return MusicGeneration(id=gen_id, config=config, created_at=now)
@@ -501,21 +592,61 @@ class Database:
             )
         await self._conn.commit()
 
+    async def list_music_generations(self, starred_only: bool = False) -> list["MusicGeneration"]:
+        q = "SELECT * FROM music_history WHERE starred = 1 ORDER BY created_at DESC" if starred_only else "SELECT * FROM music_history ORDER BY created_at DESC"
+        cursor = await self._conn.execute(q)
+        rows = await cursor.fetchall()
+        return [self._row_to_music_generation(r) for r in rows]
+
+    async def delete_music_generation(self, gen_id: str):
+        await self._conn.execute("DELETE FROM music_history WHERE id = ?", (gen_id,))
+        await self._conn.commit()
+
+    async def update_music_generation(self, gen_id: str, starred: bool | None = None, tags: list[str] | None = None):
+        updates = []
+        params = []
+        if starred is not None:
+            updates.append("starred = ?")
+            params.append(int(starred))
+        if tags is not None:
+            updates.append("tags = ?")
+            params.append(json.dumps(tags))
+        if updates:
+            params.append(gen_id)
+            await self._conn.execute(
+                f"UPDATE music_history SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            await self._conn.commit()
+
     @staticmethod
     def _row_to_music_generation(row) -> "MusicGeneration":
         from stack.models import MusicGeneration, MusicConfig
+        keys = row.keys()
         return MusicGeneration(
             id=row["id"],
             config=MusicConfig(
                 title=row["title"] or "",
                 lyrics=row["lyrics"] or "",
+                caption=row["caption"] if "caption" in keys else "",
                 genre=row["genre"] or "",
                 sub_style=row["sub_style"] or "",
                 tempo=row["tempo"] or "120",
                 mood=row["mood"] or "",
                 instrumentation=row["instrumentation"] or "",
+                vocal_description=row["vocal_description"] if "vocal_description" in keys else "",
                 duration=row["duration"] or 180,
                 language=row["language"] or "English",
+                key=row["key"] if "key" in keys else "",
+                time_signature=row["time_signature"] if "time_signature" in keys else "4/4",
+                instrumental=bool(row["instrumental"]) if "instrumental" in keys else False,
+                inference_steps=row["inference_steps"] if "inference_steps" in keys else 20,
+                guidance_scale=row["guidance_scale"] if "guidance_scale" in keys else 15.0,
+                negative_prompt=row["negative_prompt"] if "negative_prompt" in keys else "",
+                solver=row["solver"] if "solver" in keys else "heun",
+                bitrate=row["bitrate"] if "bitrate" in keys else "320k",
+                lora_name=row["lora_name"] if "lora_name" in keys else "",
+                lora_strength=row["lora_strength"] if "lora_strength" in keys else 1.0,
             ),
             audio_path=row["audio_path"],
             status=row["status"],

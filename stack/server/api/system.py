@@ -1,5 +1,9 @@
+import asyncio
+import time
 import uuid
+from datetime import datetime, timezone
 
+import httpx
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse
 
@@ -18,6 +22,8 @@ from stack.models import (
     PlanResponse,
     RequestLogEntry,
     RunningModel,
+    ServiceHealthCheck,
+    SystemHealthResponse,
     SystemStatus,
     VllmStats,
     Capabilities,
@@ -42,6 +48,113 @@ def init_system(arbiter, supervisor, registry, db, config):
     _registry = registry
     _db = db
     _config = config
+
+
+# --- Health rollup with 10-second cache ---
+
+_health_cache: SystemHealthResponse | None = None
+_health_cache_ts: float = 0
+_HEALTH_CACHE_TTL = 10.0
+
+
+async def _probe_service(svc, client: httpx.AsyncClient) -> ServiceHealthCheck:
+    """Probe a single service's health endpoint."""
+    info = _supervisor.get_info(svc.id)
+    is_running = info is not None and info.process.returncode is None
+
+    if not is_running:
+        return ServiceHealthCheck(
+            id=svc.id,
+            name=svc.name,
+            status="stopped",
+            healthy=None,
+            latency_ms=None,
+            error=None,
+        )
+
+    port = info.port
+    for host in ("127.0.0.1", "localhost"):
+        url = f"http://{host}:{port}/health"
+        t0 = time.monotonic()
+        try:
+            resp = await client.get(url)
+            elapsed = (time.monotonic() - t0) * 1000
+            if resp.status_code < 500:
+                return ServiceHealthCheck(
+                    id=svc.id,
+                    name=svc.name,
+                    status="running",
+                    healthy=True,
+                    latency_ms=round(elapsed, 1),
+                    error=None,
+                )
+            else:
+                return ServiceHealthCheck(
+                    id=svc.id,
+                    name=svc.name,
+                    status="running",
+                    healthy=False,
+                    latency_ms=round(elapsed, 1),
+                    error=f"HTTP {resp.status_code}",
+                )
+        except httpx.ConnectError:
+            continue
+        except httpx.TimeoutException:
+            return ServiceHealthCheck(
+                id=svc.id,
+                name=svc.name,
+                status="running",
+                healthy=False,
+                latency_ms=None,
+                error="timeout",
+            )
+
+    return ServiceHealthCheck(
+        id=svc.id,
+        name=svc.name,
+        status="running",
+        healthy=False,
+        latency_ms=None,
+        error="connection refused",
+    )
+
+
+@router.get("/system/health", response_model=SystemHealthResponse)
+async def system_health():
+    global _health_cache, _health_cache_ts
+
+    now = time.monotonic()
+    if _health_cache and (now - _health_cache_ts) < _HEALTH_CACHE_TTL:
+        return _health_cache
+
+    services = _config.builtin_services
+    async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=2.0)) as client:
+        results = await asyncio.gather(
+            *[_probe_service(svc, client) for svc in services]
+        )
+
+    checks = list(results)
+    running = [c for c in checks if c.status == "running"]
+    healthy_count = sum(1 for c in running if c.healthy is True)
+    stopped_count = sum(1 for c in checks if c.status == "stopped")
+
+    if not running and stopped_count == len(checks):
+        overall = "healthy"  # all stopped is a valid state, not unhealthy
+    elif all(c.healthy is True for c in running):
+        overall = "healthy"
+    elif healthy_count > 0:
+        overall = "degraded"
+    else:
+        overall = "unhealthy"
+
+    response = SystemHealthResponse(
+        status=overall,
+        services=checks,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+    )
+    _health_cache = response
+    _health_cache_ts = now
+    return response
 
 
 @router.get("/system/status", response_model=SystemStatus)
@@ -327,6 +440,7 @@ _API_DOCS = {
             "name": "System",
             "endpoints": [
                 {"method": "GET", "path": "/system/status", "description": "Get system status including memory, running models, and capabilities", "response": "SystemStatus"},
+                {"method": "GET", "path": "/system/health", "description": "Get service health rollup with per-service probe results (cached 10s)", "response": "SystemHealthResponse"},
                 {"method": "GET", "path": "/models", "description": "List all registered models", "response": "ModelInfo[]"},
                 {"method": "GET", "path": "/models/{model_id}", "description": "Get details for a specific model", "response": "ModelInfo"},
                 {"method": "POST", "path": "/models/{model_id}/start", "description": "Start a model (loads into memory)", "response": "{status, model}"},

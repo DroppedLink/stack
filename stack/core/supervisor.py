@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import signal
@@ -6,6 +7,7 @@ import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from stack.config import BuiltinService, StackConfig
@@ -20,11 +22,59 @@ logger = logging.getLogger(__name__)
 BACKOFF_INITIAL = 5.0
 BACKOFF_CAP = 60.0
 
+STATE_FILE = Path("stack.state.json")
+
+
+class AdoptedProcess:
+    """Wraps a PID adopted from a previous session for liveness tracking."""
+
+    def __init__(self, pid: int):
+        self._pid = pid
+        self._returncode: int | None = None
+
+    @property
+    def pid(self) -> int:
+        return self._pid
+
+    @property
+    def returncode(self) -> int | None:
+        if self._returncode is not None:
+            return self._returncode
+        try:
+            os.kill(self._pid, 0)
+            return None
+        except ProcessLookupError:
+            self._returncode = -1
+            return -1
+        except PermissionError:
+            # Process exists but we can't signal it (still alive)
+            return None
+
+    def send_signal(self, sig: signal.Signals):
+        try:
+            os.kill(self._pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def kill(self):
+        try:
+            os.kill(self._pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    async def wait(self, timeout: float = 10) -> int:
+        deadline = time.monotonic() + timeout
+        while self.returncode is None and time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+        if self.returncode is None:
+            self._returncode = -1
+        return self._returncode or -1
+
 
 @dataclass
 class ProcessInfo:
     model_id: str
-    process: asyncio.subprocess.Process
+    process: asyncio.subprocess.Process | AdoptedProcess
     port: int
     memory_budget: int
     started_at: float = field(default_factory=time.time)
@@ -32,44 +82,173 @@ class ProcessInfo:
     stderr_buffer: deque = field(default_factory=lambda: deque(maxlen=1000))
     requests_served: int = 0
     backoff_delay: float = BACKOFF_INITIAL
+    adopted: bool = False
 
 
 class Supervisor:
     def __init__(self, config: StackConfig):
         self.config = config
         self.processes: dict[str, ProcessInfo] = {}
-        self._next_port = 8001
         self._monitor_task: asyncio.Task | None = None
         self._db: Database | None = None
         self._stopped_by_user: set[str] = set()
+        self._port_map: dict[str, int] = {}
+        # Tracked restart tasks so they can be cancelled on shutdown
+        self._scheduled_restarts: dict[str, asyncio.Task] = {}
+        for svc in config.builtin_services:
+            if svc.port:
+                self._port_map[svc.id] = svc.port
 
     def set_db(self, db: "Database"):
         self._db = db
 
-    async def reconcile(self):
-        """Reset stale running/loading statuses after a restart."""
-        if not self._db:
-            return
-        models = await self._db.list_models()
-        reset_count = 0
-        for m in models:
-            if m.status in (ModelStatus.RUNNING, ModelStatus.LOADING):
-                await self._db.update_status(m.id, ModelStatus.AVAILABLE)
-                logger.info(
-                    "Reconciled stale %s status for model %s",
-                    m.status.value, m.id,
-                )
-                reset_count += 1
-        if reset_count:
-            logger.info("Reconciled %d stale model(s) to available", reset_count)
+    # --- Port management ---
 
-    def allocate_port(self) -> int:
-        port = self._next_port
+    def _resolve_port(self, model_id: str) -> int:
+        """Use configured port if available, otherwise auto-allocate."""
+        if model_id in self._port_map:
+            return self._port_map[model_id]
         used = {p.port for p in self.processes.values()}
+        port = 8001
         while port in used:
             port += 1
-        self._next_port = port + 1
         return port
+
+    # --- State file ---
+
+    def _write_state(self):
+        """Persist running service state to disk."""
+        state = {}
+        for mid, info in self.processes.items():
+            # Isolate each process so one bad entry doesn't block the rest
+            try:
+                proc = info.process
+                pid = proc.pid if proc else None
+                if pid and (info.process.returncode is None):
+                    state[mid] = {
+                        "pid": pid,
+                        "port": info.port,
+                        "started_at": info.started_at,
+                        "memory_budget": info.memory_budget,
+                    }
+            except Exception as e:
+                logger.warning("Skipping state for %s: %s", mid, e)
+        try:
+            STATE_FILE.write_text(json.dumps(state, indent=2))
+        except (OSError, TypeError) as e:
+            logger.warning("Failed to write state file: %s", e)
+
+    def _read_state(self) -> dict:
+        """Read persisted state from disk."""
+        try:
+            if STATE_FILE.exists():
+                return json.loads(STATE_FILE.read_text())
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("Failed to read state file: %s", e)
+        return {}
+
+    def _clear_state(self):
+        try:
+            STATE_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # --- Startup reconciliation ---
+
+    async def reconcile(self):
+        """On startup, probe known ports and adopt running services.
+
+        Instead of blindly resetting everything to AVAILABLE, check if
+        services from a previous session are still alive and re-adopt them.
+        """
+        if not self._db:
+            return
+
+        models = await self._db.list_models()
+        previous_state = self._read_state()
+
+        adopted = 0
+        reset = 0
+
+        for m in models:
+            if m.status not in (ModelStatus.RUNNING, ModelStatus.LOADING):
+                continue
+
+            # Try to adopt from previous state
+            saved = previous_state.get(m.id)
+            port = saved["port"] if saved else self._port_map.get(m.id)
+
+            if port and await self._probe_port(port):
+                pid = saved.get("pid") if saved else None
+                if pid and self._pid_alive(pid):
+                    logger.info(
+                        "Adopting running service %s (pid=%d, port=%d)",
+                        m.id, pid, port,
+                    )
+                    info = ProcessInfo(
+                        model_id=m.id,
+                        process=AdoptedProcess(pid),
+                        port=port,
+                        memory_budget=saved.get("memory_budget", m.estimated_vram) if saved else m.estimated_vram,
+                        started_at=saved.get("started_at", time.time()) if saved else time.time(),
+                        adopted=True,
+                    )
+                    self.processes[m.id] = info
+                    await self._db.update_status(m.id, ModelStatus.RUNNING, f"http://localhost:{port}")
+                    adopted += 1
+                else:
+                    # Port responds but PID is dead or unknown — don't adopt to
+                    # avoid attaching to a process we didn't start.
+                    logger.warning(
+                        "Port %d responding for %s but PID %s is not alive; "
+                        "skipping adoption and resetting to available",
+                        port, m.id,
+                        pid if pid else "(none)",
+                    )
+                    await self._db.update_status(m.id, ModelStatus.AVAILABLE)
+                    reset += 1
+            else:
+                # Service is dead, reset to available
+                logger.info(
+                    "Service %s was %s but port %s not responding; resetting to available",
+                    m.id, m.status.value, port,
+                )
+                await self._db.update_status(m.id, ModelStatus.AVAILABLE)
+                reset += 1
+
+        if adopted or reset:
+            logger.info(
+                "Reconcile: adopted %d, reset %d",
+                adopted, reset,
+            )
+
+        self._clear_state()
+
+    @staticmethod
+    async def _probe_port(port: int, path: str = "/health") -> bool:
+        """HTTP GET a port to check if a service is alive."""
+        import httpx
+        for host in ("127.0.0.1", "localhost"):
+            try:
+                async with httpx.AsyncClient(timeout=3) as client:
+                    resp = await client.get(f"http://{host}:{port}{path}")
+                    if resp.status_code < 500:
+                        return True
+            except (httpx.ConnectError, httpx.TimeoutException):
+                pass
+        return False
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    # --- Monitoring ---
 
     async def start_monitor(self):
         self._monitor_task = asyncio.create_task(self._monitor_loop())
@@ -96,30 +275,32 @@ class Supervisor:
             model_id, exit_code,
         )
 
-        # Update DB status
         if self._db:
             await self._db.update_status(model_id, ModelStatus.AVAILABLE)
 
-        # Remove from tracked processes
         self.processes.pop(model_id, None)
+        self._write_state()
 
-        # Skip restart if the user explicitly stopped this model
         if model_id in self._stopped_by_user:
             self._stopped_by_user.discard(model_id)
             logger.info("Model %s was stopped by user; not auto-restarting", model_id)
             return
 
-        # Schedule restart with exponential backoff
         delay = info.backoff_delay
         logger.info(
             "Scheduling restart for %s in %.0fs (backoff)", model_id, delay,
         )
-        asyncio.create_task(self._restart_with_backoff(model_id, delay))
+        # Cancel any previously scheduled restart for this model
+        existing = self._scheduled_restarts.get(model_id)
+        if existing and not existing.done():
+            existing.cancel()
+        task = asyncio.create_task(self._restart_with_backoff(model_id, delay))
+        self._scheduled_restarts[model_id] = task
+        task.add_done_callback(lambda t, mid=model_id: self._scheduled_restarts.pop(mid, None))
 
     async def _restart_with_backoff(self, model_id: str, delay: float):
         await asyncio.sleep(delay)
 
-        # Check again if user stopped while we were waiting
         if model_id in self._stopped_by_user:
             self._stopped_by_user.discard(model_id)
             return
@@ -132,14 +313,19 @@ class Supervisor:
             logger.warning("Model %s no longer in DB; skipping restart", model_id)
             return
 
-        # Check current DB status - don't restart if already running/being started
         if model.status in (ModelStatus.RUNNING, ModelStatus.LOADING):
             return
 
         logger.info("Auto-restarting model %s", model_id)
         try:
-            info = await self.start_model(model, model.estimated_vram)
-            info.backoff_delay = BACKOFF_INITIAL  # reset backoff on success
+            svc = next(
+                (s for s in self.config.builtin_services if s.id == model_id), None
+            )
+            if svc:
+                info = await self.start_service(svc, model.estimated_vram)
+            else:
+                info = await self.start_model(model, model.estimated_vram)
+            info.backoff_delay = BACKOFF_INITIAL
             endpoint = f"http://localhost:{info.port}"
             await self._db.update_status(model_id, ModelStatus.RUNNING, endpoint)
             logger.info("Model %s auto-restarted on port %d", model_id, info.port)
@@ -147,26 +333,19 @@ class Supervisor:
             logger.error("Auto-restart failed for %s: %s", model_id, e)
             if self._db:
                 await self._db.update_status(model_id, ModelStatus.ERROR)
-            # Increase backoff for next attempt, capped
-            if model_id in self.processes:
-                self.processes[model_id].backoff_delay = min(
-                    delay * 2, BACKOFF_CAP
-                )
-            else:
-                # Process failed to start, schedule another attempt with increased backoff
-                next_delay = min(delay * 2, BACKOFF_CAP)
-                logger.info(
-                    "Scheduling retry for %s in %.0fs", model_id, next_delay,
-                )
-                asyncio.create_task(
-                    self._restart_with_backoff(model_id, next_delay)
-                )
+            next_delay = min(delay * 2, BACKOFF_CAP)
+            logger.info("Scheduling retry for %s in %.0fs", model_id, next_delay)
+            retry_task = asyncio.create_task(self._restart_with_backoff(model_id, next_delay))
+            self._scheduled_restarts[model_id] = retry_task
+            retry_task.add_done_callback(lambda t, mid=model_id: self._scheduled_restarts.pop(mid, None))
+
+    # --- Start ---
 
     async def start_model(
         self, model: ModelInfo, mem_budget: int
     ) -> ProcessInfo:
         profile = get_profile(model.backend)
-        port = self.allocate_port()
+        port = self._resolve_port(model.id)
         spec = profile.build_launch_command(model, port, mem_budget, self.config)
 
         logger.info("Starting %s: %s", model.id, " ".join(spec.command))
@@ -192,69 +371,13 @@ class Supervisor:
             self._read_stream(process.stderr, info.stderr_buffer, model.id)
         )
 
+        self._write_state()
         return info
-
-    async def _read_stream(self, stream, buffer, model_id):
-        try:
-            while True:
-                line = await stream.readline()
-                if not line:
-                    break
-                buffer.append(line.decode("utf-8", errors="replace").rstrip())
-        except Exception:
-            pass
-
-    async def stop_model(self, model_id: str) -> bool:
-        info = self.processes.get(model_id)
-        if not info:
-            return False
-
-        self._stopped_by_user.add(model_id)
-        logger.info("Stopping %s (PID %d)", model_id, info.process.pid)
-
-        try:
-            info.process.send_signal(signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-
-        try:
-            await asyncio.wait_for(info.process.wait(), timeout=10)
-        except asyncio.TimeoutError:
-            logger.warning("%s did not exit, sending SIGKILL", model_id)
-            try:
-                info.process.kill()
-            except ProcessLookupError:
-                pass
-            await info.process.wait()
-
-        del self.processes[model_id]
-        return True
-
-    async def stop_all(self):
-        for model_id in list(self.processes.keys()):
-            await self.stop_model(model_id)
-
-    def get_info(self, model_id: str) -> ProcessInfo | None:
-        return self.processes.get(model_id)
-
-    def is_running(self, model_id: str) -> bool:
-        info = self.processes.get(model_id)
-        return info is not None and info.process.returncode is None
-
-    def get_uptime(self, model_id: str) -> int:
-        info = self.processes.get(model_id)
-        return int(time.time() - info.started_at) if info else 0
-
-    def get_logs(self, model_id: str, lines: int = 100) -> list[str]:
-        info = self.processes.get(model_id)
-        if not info:
-            return []
-        return list(info.stdout_buffer)[-lines:] + list(info.stderr_buffer)[-lines:]
 
     async def start_service(
         self, service: BuiltinService, mem_budget: int
     ) -> ProcessInfo:
-        port = self.allocate_port()
+        port = self._resolve_port(service.id)
         python = sys.executable
         cmd = [
             python, "-m", service.runner,
@@ -274,6 +397,8 @@ class Supervisor:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            # Start in new process group so we can kill the entire tree
+            preexec_fn=os.setpgrp,
         )
 
         info = ProcessInfo(
@@ -291,4 +416,101 @@ class Supervisor:
             self._read_stream(process.stderr, info.stderr_buffer, service.id)
         )
 
+        self._write_state()
         return info
+
+    async def _read_stream(self, stream, buffer, model_id):
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                buffer.append(line.decode("utf-8", errors="replace").rstrip())
+        except Exception:
+            pass
+
+    # --- Stop ---
+
+    async def stop_model(self, model_id: str) -> bool:
+        info = self.processes.get(model_id)
+        if not info:
+            return False
+
+        self._stopped_by_user.add(model_id)
+
+        pid = info.process.pid
+        pgid = self._get_pgid(pid)
+        logger.info("Stopping %s (PID %d, PGID %d)", model_id, pid, pgid or 0)
+
+        # Try graceful shutdown — kill the process group to catch children
+        if pgid:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    info.process.send_signal(signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        else:
+            try:
+                info.process.send_signal(signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+        try:
+            await asyncio.wait_for(info.process.wait(), timeout=10)
+        except asyncio.TimeoutError:
+            logger.warning("%s did not exit, force-killing process group", model_id)
+            if pgid:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    info.process.kill()
+            else:
+                info.process.kill()
+            try:
+                await asyncio.wait_for(info.process.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
+
+        del self.processes[model_id]
+        self._write_state()
+        return True
+
+    async def stop_all(self):
+        """Gracefully stop all services and persist state."""
+        # Cancel any pending restart tasks to prevent orphaned processes
+        for mid, task in list(self._scheduled_restarts.items()):
+            task.cancel()
+        self._scheduled_restarts.clear()
+
+        for model_id in list(self.processes.keys()):
+            await self.stop_model(model_id)
+        self._clear_state()
+
+    @staticmethod
+    def _get_pgid(pid: int) -> int | None:
+        """Get process group ID for a PID."""
+        try:
+            return os.getpgid(pid)
+        except (ProcessLookupError, PermissionError):
+            return None
+
+    # --- Query ---
+
+    def get_info(self, model_id: str) -> ProcessInfo | None:
+        return self.processes.get(model_id)
+
+    def is_running(self, model_id: str) -> bool:
+        info = self.processes.get(model_id)
+        return info is not None and info.process.returncode is None
+
+    def get_uptime(self, model_id: str) -> int:
+        info = self.processes.get(model_id)
+        return int(time.time() - info.started_at) if info else 0
+
+    def get_logs(self, model_id: str, lines: int = 100) -> list[str]:
+        info = self.processes.get(model_id)
+        if not info:
+            return []
+        return list(info.stdout_buffer)[-lines:] + list(info.stderr_buffer)[-lines:]

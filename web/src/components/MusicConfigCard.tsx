@@ -1,32 +1,45 @@
-import { useState } from 'react';
-import type { MusicConfigCard } from '../types';
+import { useState, useEffect } from 'react';
+import type { MusicConfigCard, LoRAModel } from '../types';
 
 interface Props {
   card: MusicConfigCard;
+  loras: LoRAModel[];
   onSelect: () => void;
   onUpdate: (config: MusicConfigCard['config']) => void;
   onDelete: () => void;
   onClone: () => void;
   onGenerate: () => void;
   onSendToLLM: () => void;
+  onSavePreset: (name: string) => void;
 }
 
-export function MusicConfigCard({ card, onSelect, onUpdate, onDelete, onClone, onGenerate, onSendToLLM }: Props) {
+export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onClone, onGenerate, onSendToLLM, onSavePreset }: Props) {
   const [editing, setEditing] = useState(false);
   const [editConfig, setEditConfig] = useState(card.config);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [savingPreset, setSavingPreset] = useState(false);
+  const [presetName, setPresetName] = useState('');
+  const [audioError, setAudioError] = useState<string | null>(null);
+  // Track which number fields are currently empty (user cleared them)
+  const [emptyFields, setEmptyFields] = useState<Set<string>>(new Set());
+
+  // Clear audio error when a new generation starts
+  useEffect(() => { setAudioError(null); }, [card.generationId]);
 
   function handleSave() {
     onUpdate(editConfig);
     setEditing(false);
+    setEmptyFields(new Set());
   }
 
   function handleCancelEdit() {
     setEditConfig(card.config);
     setEditing(false);
+    setEmptyFields(new Set());
   }
 
-  const field = (label: string, key: keyof MusicConfigCard['config'], type: string = 'text') => (
+  const field = (label: string, key: keyof MusicConfigCard['config'], type: string = 'text', options?: { value: string; label: string }[]) => (
     <div className="space-y-1">
       <label className="text-xs text-gray-500">{label}</label>
       {type === 'textarea' ? (
@@ -39,10 +52,40 @@ export function MusicConfigCard({ card, onSelect, onUpdate, onDelete, onClone, o
       ) : type === 'number' ? (
         <input
           type="number"
-          value={editConfig[key] as number}
-          onChange={(e) => setEditConfig({ ...editConfig, [key]: parseInt(e.target.value) || 0 })}
+          value={emptyFields.has(key) ? '' : (editConfig[key] as number)}
+          onChange={(e) => {
+            const val = e.target.value;
+            if (val === '') {
+              setEmptyFields((prev) => new Set(prev).add(key));
+              setEditConfig({ ...editConfig, [key]: 0 });
+            } else {
+              setEmptyFields((prev) => { const next = new Set(prev); next.delete(key); return next; });
+              setEditConfig({
+                ...editConfig,
+                [key]: key === 'guidance_scale' ? parseFloat(val) || 0 : parseInt(val) || 0,
+              });
+            }
+          }}
           className="w-full rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs text-gray-300 focus:border-gray-600 focus:outline-none"
         />
+      ) : type === 'checkbox' ? (
+        <label className="flex items-center gap-2 py-1">
+          <input
+            type="checkbox"
+            checked={editConfig[key] as boolean}
+            onChange={(e) => setEditConfig({ ...editConfig, [key]: e.target.checked })}
+            className="rounded border-gray-700"
+          />
+          <span className="text-xs text-gray-400">{label}</span>
+        </label>
+      ) : type === 'select' && options ? (
+        <select
+          value={editConfig[key] as string}
+          onChange={(e) => setEditConfig({ ...editConfig, [key]: e.target.value })}
+          className="w-full rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs text-gray-300 focus:border-gray-600 focus:outline-none"
+        >
+          {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+        </select>
       ) : (
         <input
           type="text"
@@ -72,18 +115,63 @@ export function MusicConfigCard({ card, onSelect, onUpdate, onDelete, onClone, o
       {editing ? (
         <div className="space-y-2 mb-3">
           {field('Title', 'title')}
+          {field('Caption (sound description)', 'caption', 'textarea')}
           {field('Lyrics', 'lyrics', 'textarea')}
           <div className="grid grid-cols-2 gap-2">
             {field('Genre', 'genre')}
             {field('Sub-style', 'sub_style')}
             {field('Tempo (BPM)', 'tempo')}
             {field('Mood', 'mood')}
+            {field('Key', 'key')}
+            {field('Time Sig', 'time_signature')}
           </div>
           {field('Instrumentation', 'instrumentation')}
+          {field('Vocal Description', 'vocal_description')}
           <div className="grid grid-cols-2 gap-2">
             {field('Duration (s)', 'duration', 'number')}
             {field('Language', 'language')}
           </div>
+          {field('Instrumental', 'instrumental', 'checkbox')}
+          <button
+            onClick={(e) => { e.stopPropagation(); setShowAdvanced(!showAdvanced); }}
+            className="text-xs text-gray-500 hover:text-gray-400"
+          >
+            {showAdvanced ? 'Hide' : 'Show'} advanced...
+          </button>
+          {showAdvanced && (
+            <div className="grid grid-cols-2 gap-2">
+              {field('Inference Steps', 'inference_steps', 'number')}
+              {field('Guidance Scale', 'guidance_scale', 'number')}
+              {field('Solver', 'solver', 'select', [
+                { value: 'euler', label: 'Euler (fast)' },
+                { value: 'heun', label: 'Heun (higher quality)' },
+              ])}
+              {field('Audio Bitrate', 'bitrate', 'select', [
+                { value: '128k', label: '128 kbps' },
+                { value: '192k', label: '192 kbps' },
+                { value: '256k', label: '256 kbps' },
+                { value: '320k', label: '320 kbps' },
+              ])}
+              {field('Negative Prompt', 'negative_prompt')}
+              <div className="col-span-2 border-t border-gray-700 pt-2 mt-1">
+                <span className="text-xs text-gray-500 uppercase tracking-wide">Style Model</span>
+              </div>
+              {field('Style LoRA', 'lora_name', 'select', [
+                { value: '', label: 'None (base model)' },
+                ...loras.map(l => ({ value: l.name, label: l.display_name })),
+              ])}
+              {field('LoRA Strength', 'lora_strength', 'number')}
+              {editConfig.lora_name && (() => {
+                const selectedLora = loras.find(l => l.name === editConfig.lora_name);
+                return selectedLora?.trigger_words ? (
+                  <div className="col-span-2">
+                    <label className="text-xs text-gray-500">Trigger Words</label>
+                    <p className="text-xs text-gray-400 mt-0.5">{selectedLora.trigger_words}</p>
+                  </div>
+                ) : null;
+              })()}
+            </div>
+          )}
           <div className="flex gap-2 pt-1">
             <button onClick={(e) => { e.stopPropagation(); handleSave(); }} className="rounded bg-violet-600 px-3 py-1 text-xs text-white hover:bg-violet-500">Save</button>
             <button onClick={(e) => { e.stopPropagation(); handleCancelEdit(); }} className="rounded bg-gray-700 px-3 py-1 text-xs text-gray-300 hover:bg-gray-600">Cancel</button>
@@ -94,7 +182,22 @@ export function MusicConfigCard({ card, onSelect, onUpdate, onDelete, onClone, o
           {card.config.genre && <p><span className="text-gray-500">Genre:</span> {card.config.genre}{card.config.sub_style ? ` — ${card.config.sub_style}` : ''}</p>}
           {card.config.mood && <p><span className="text-gray-500">Mood:</span> {card.config.mood}</p>}
           {card.config.instrumentation && <p><span className="text-gray-500">Instruments:</span> {card.config.instrumentation}</p>}
-          <p><span className="text-gray-500">Tempo:</span> {card.config.tempo} BPM &middot; <span className="text-gray-500">Duration:</span> {card.config.duration}s</p>
+          {card.config.vocal_description && <p><span className="text-gray-500">Vocals:</span> {card.config.vocal_description}</p>}
+          <p>
+            <span className="text-gray-500">Tempo:</span> {card.config.tempo} BPM
+            {card.config.key ? ` · Key: ${card.config.key}` : ''}
+            {card.config.time_signature ? ` · ${card.config.time_signature}` : ''}
+            {' · '}<span className="text-gray-500">Duration:</span> {card.config.duration}s
+            {card.config.instrumental ? ' · Instrumental' : ''}
+          </p>
+          {card.config.lora_name && (() => {
+            const lora = loras.find(l => l.name === card.config.lora_name);
+            return (
+              <span className="mr-1 inline-flex items-center rounded-full bg-violet-900/40 px-2 py-0.5 text-[10px] text-violet-300">
+                {lora?.display_name ?? card.config.lora_name}
+              </span>
+            );
+          })()}
           {card.config.lyrics && (
             <details className="mt-1">
               <summary className="cursor-pointer text-gray-500 hover:text-gray-400">Lyrics ({card.config.lyrics.split('\n').length} lines)</summary>
@@ -113,6 +216,14 @@ export function MusicConfigCard({ card, onSelect, onUpdate, onDelete, onClone, o
           </span>
         ) : (
           <>
+            {card.generationId && (
+              <div>
+                <audio controls className="h-7 w-full max-w-[200px]" preload="none" onError={() => setAudioError('Failed to load audio')}>
+                  <source src={`/api/v1/music/generate/${card.generationId}/audio`} type="audio/mpeg" />
+                </audio>
+                {audioError && <p className="text-[10px] text-red-400 mt-0.5">{audioError}</p>}
+              </div>
+            )}
             <button
               onClick={(e) => { e.stopPropagation(); onGenerate(); }}
               className="rounded bg-violet-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-violet-500 transition-colors"
@@ -128,6 +239,52 @@ export function MusicConfigCard({ card, onSelect, onUpdate, onDelete, onClone, o
             <button onClick={(e) => { e.stopPropagation(); onSendToLLM(); }} className="rounded px-2 py-1 text-xs text-gray-400 hover:text-gray-200 hover:bg-gray-800 transition-colors">
               Send to LLM
             </button>
+            {savingPreset ? (
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  placeholder="Preset name..."
+                  className="w-24 rounded border border-gray-700 bg-gray-800 px-1.5 py-0.5 text-xs text-gray-300 focus:border-violet-500 focus:outline-none"
+                  autoFocus
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && presetName.trim()) {
+                      onSavePreset(presetName.trim());
+                      setSavingPreset(false);
+                      setPresetName('');
+                    }
+                    if (e.key === 'Escape') {
+                      setSavingPreset(false);
+                      setPresetName('');
+                    }
+                  }}
+                />
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (presetName.trim()) {
+                      onSavePreset(presetName.trim());
+                      setSavingPreset(false);
+                      setPresetName('');
+                    }
+                  }}
+                  className="rounded bg-violet-600 px-1.5 py-0.5 text-xs text-white hover:bg-violet-500"
+                >
+                  Save
+                </button>
+                <button
+                  onClick={(e) => { e.stopPropagation(); setSavingPreset(false); setPresetName(''); }}
+                  className="rounded px-1.5 py-0.5 text-xs text-gray-400 hover:text-gray-200"
+                >
+                  x
+                </button>
+              </div>
+            ) : (
+              <button onClick={(e) => { e.stopPropagation(); setPresetName(card.config.title || ''); setSavingPreset(true); }} className="rounded px-2 py-1 text-xs text-gray-400 hover:text-gray-200 hover:bg-gray-800 transition-colors">
+                Save Preset
+              </button>
+            )}
             {confirmDelete ? (
               <div className="ml-auto flex gap-1">
                 <button onClick={(e) => { e.stopPropagation(); onDelete(); setConfirmDelete(false); }} className="rounded bg-red-900/60 px-2 py-1 text-xs text-red-300 hover:bg-red-900">Confirm</button>

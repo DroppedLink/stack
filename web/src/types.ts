@@ -135,13 +135,34 @@ export interface RequestLogEntry {
 export interface MusicConfig {
   title: string;
   lyrics: string;
+  caption: string;
   genre: string;
   sub_style: string;
   tempo: string;
   mood: string;
   instrumentation: string;
+  vocal_description: string;
   duration: number;
   language: string;
+  key: string;
+  time_signature: string;
+  instrumental: boolean;
+  inference_steps: number;
+  guidance_scale: number;
+  negative_prompt: string;
+  solver: string;
+  bitrate: string;
+  lora_name: string;
+  lora_strength: number;
+}
+
+export interface LoRAModel {
+  name: string;
+  display_name: string;
+  trigger_words: string;
+  strength: number;
+  size_mb: number;
+  description: string;
 }
 
 export interface MusicPreset {
@@ -170,4 +191,12 @@ export interface MusicConfigCard {
   generating: boolean;
   generationId: string | null;
   editing: boolean;
+  error?: string;
+}
+
+export interface MusicSample {
+  id: string;
+  name: string;
+  filename: string;
+  created_at: string;
 }

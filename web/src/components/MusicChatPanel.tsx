@@ -49,6 +49,8 @@ export function MusicChatPanel({ selectedCard, language, onConfigGenerated, onCo
 
     const controller = new AbortController();
     abortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => { timedOut = true; controller.abort(); }, 60_000);
 
     try {
       const apiMessages = updated.map((m) => ({ role: m.role, content: m.content }));
@@ -105,6 +107,9 @@ export function MusicChatPanel({ selectedCard, language, onConfigGenerated, onCo
               if (delta.reasoning_content) {
                 clone.reasoning = (clone.reasoning || '') + delta.reasoning_content;
               }
+              if (delta.reasoning) {
+                clone.reasoning = (clone.reasoning || '') + delta.reasoning;
+              }
               msgs[msgs.length - 1] = clone;
               return msgs;
             });
@@ -140,8 +145,14 @@ export function MusicChatPanel({ selectedCard, language, onConfigGenerated, onCo
       });
 
     } catch (e: any) {
-      if (e.name === 'AbortError') return;
-      setError(e.message || 'Unknown error');
+      if (e instanceof DOMException && e.name === 'AbortError') {
+        if (timedOut) {
+          setError('Request timed out. Please try again.');
+        }
+        // Manual abort — just stop silently
+      } else {
+        setError(e.message || 'Unknown error');
+      }
       setMessages((prev) => {
         const updated = [...prev];
         const last = updated[updated.length - 1];
@@ -151,6 +162,7 @@ export function MusicChatPanel({ selectedCard, language, onConfigGenerated, onCo
         return updated;
       });
     } finally {
+      clearTimeout(timeoutId);
       setStreaming(false);
       abortRef.current = null;
     }

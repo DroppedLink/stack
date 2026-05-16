@@ -1,14 +1,44 @@
-import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration } from './types';
+import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel } from './types';
 
 const BASE = '/api/v1';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const resp = await fetch(`${BASE}${path}`, options);
-  if (!resp.ok) {
-    const body = await resp.json().catch(() => ({ detail: resp.statusText }));
-    throw body;
+  const MAX_RETRIES = 2;
+  let lastError: any;
+
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30_000);
+    try {
+      const resp = await fetch(`${BASE}${path}`, {
+        ...options,
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => ({ detail: resp.statusText }));
+        // Only retry on 5xx errors
+        if (resp.status >= 500 && attempt < MAX_RETRIES) {
+          lastError = body;
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
+        throw body;
+      }
+      return resp.json();
+    } catch (e: any) {
+      // Retry on network errors (TypeError) or abort (timeout), but not on 4xx
+      if ((e instanceof TypeError || (e instanceof DOMException && e.name === 'AbortError')) && attempt < MAX_RETRIES) {
+        lastError = e;
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
+      }
+      if (lastError && attempt === MAX_RETRIES) throw lastError;
+      throw e;
+    } finally {
+      clearTimeout(timeoutId);
+    }
   }
-  return resp.json();
+  throw lastError;
 }
 
 async function requestBlob(path: string, options?: RequestInit): Promise<{ blob: Blob; headers: Headers }> {
@@ -100,4 +130,24 @@ export const api = {
     request<MusicGeneration>(`/music/generate/${id}`),
   getMusicGenerationAudio: (id: string) =>
     requestBlob(`/music/generate/${id}/audio`),
+  fetchLoRAs: () =>
+    request<LoRAModel[]>('/music/loras'),
+
+  // Music Library
+  listMusicHistory: (starred?: boolean) =>
+    request<MusicGeneration[]>(`/music/history${starred ? '?starred=true' : ''}`),
+  deleteMusicHistory: (id: string) =>
+    request<{ status: string }>(`/music/history/${id}`, { method: 'DELETE' }),
+  updateMusicHistory: (id: string, data: { starred?: boolean; tags?: string[] }) =>
+    request<{ status: string }>(`/music/history/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+  listMusicSamples: () =>
+    request<MusicSample[]>('/music/samples'),
+  uploadMusicSample: (data: FormData) =>
+    request<{ status: string; sample: MusicSample }>('/music/samples', { method: 'POST', body: data }),
+  deleteMusicSample: (id: string) =>
+    request<{ status: string }>(`/music/samples/${id}`, { method: 'DELETE' }),
 };
