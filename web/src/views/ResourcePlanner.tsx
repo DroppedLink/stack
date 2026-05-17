@@ -14,7 +14,7 @@ export function ResourcePlanner({
   const [executing, setExecuting] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
 
-  const available = models.filter((m) => m.status === 'available');
+  const available = models.filter((m) => !wanted.find((w) => w.id === m.id));
   const totalRequired = wanted.reduce((sum, m) => sum + m.estimated_vram, 0);
 
   function addToWanted(model: ModelInfo) {
