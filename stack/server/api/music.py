@@ -536,7 +536,7 @@ async def music_chat(request: MusicChatRequest):
     """Stream LLM chat with web search/scrape tools for music assistance."""
     system = SYSTEM_PROMPT.replace("Always respond in English", f"Always respond in {request.language}")
 
-    messages = [{"role": "system", "content": system}]
+    system_parts = [system]
 
     # Inject available LoRA style models
     lora_dir = _find_lora_dir()
@@ -548,17 +548,16 @@ async def music_chat(request: MusicChatRequest):
                 f"{' (trigger: ' + l.trigger_words + ')' if l.trigger_words else ''}"
                 for l in available_loras
             )
-            messages.append({
-                "role": "system",
-                "content": f"Available style models (LoRA adapters):\n{lora_info}\n\nYou can recommend these when the user's genre/style matches. Include lora_name and lora_strength in the config JSON when appropriate.",
-            })
+            system_parts.append(f"Available style models (LoRA adapters):\n{lora_info}\n\nYou can recommend these when the user's genre/style matches. Include lora_name and lora_strength in the config JSON when appropriate.")
 
     if request.selected_config:
         config_context = f"""Current selected config:
 {json.dumps(request.selected_config.model_dump(), indent=2)}
 
 The user is editing this config. Modify it based on their request and output an updated <<CONFIG>> block."""
-        messages.append({"role": "system", "content": config_context})
+        system_parts.append(config_context)
+
+    messages = [{"role": "system", "content": "\n\n".join(system_parts)}]
 
     messages.extend(request.messages)
 
