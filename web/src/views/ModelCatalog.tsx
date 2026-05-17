@@ -27,9 +27,11 @@ type FilterTab = 'all' | ModelType;
 export function ModelCatalog({
   models,
   onSelect,
+  loading = false,
 }: {
   models: ModelInfo[];
   onSelect: (model: ModelInfo) => void;
+  loading?: boolean;
 }) {
   const [filter, setFilter] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
@@ -86,7 +88,25 @@ export function ModelCatalog({
 
       {/* Model list */}
       <div className="space-y-2">
-        {filtered.map((model) => (
+        {loading ? (
+          <>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <div key={i} className="flex items-center justify-between rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 px-4 py-3 animate-pulse">
+                <div className="flex items-center gap-3">
+                  <div className="h-2.5 w-2.5 rounded-full bg-gray-300 dark:bg-gray-700" />
+                  <div className="space-y-1.5">
+                    <div className="h-3.5 w-28 rounded bg-gray-200 dark:bg-gray-700" />
+                    <div className="h-2.5 w-20 rounded bg-gray-200 dark:bg-gray-700" />
+                  </div>
+                </div>
+                <div className="flex items-center gap-3">
+                  <div className="h-4 w-10 rounded bg-gray-200 dark:bg-gray-700" />
+                  <div className="h-3 w-8 rounded bg-gray-200 dark:bg-gray-700" />
+                </div>
+              </div>
+            ))}
+          </>
+        ) : filtered.map((model) => (
           <button
             key={model.id}
             onClick={() => onSelect(model)}
@@ -112,7 +132,7 @@ export function ModelCatalog({
             </div>
           </button>
         ))}
-        {filtered.length === 0 && (
+        {!loading && filtered.length === 0 && (
           <div className="py-8 text-center text-gray-400 dark:text-gray-500">
             {models.length === 0 ? 'No models discovered. Add models to watched directories.' : 'No models match your filter.'}
           </div>

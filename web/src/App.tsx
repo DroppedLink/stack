@@ -40,6 +40,7 @@ const navItems: { key: View; label: string }[] = [
 function AppContent() {
   const [view, setView] = useState<View>('overview');
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(true);
   const [selectedModel, setSelectedModel] = useState<ModelInfo | null>(null);
   const [manualMode, setManualMode] = useState(false);
   const [applyTemplate, setApplyTemplate] = useState<{category: string; config: Record<string, unknown>} | null>(null);
@@ -64,6 +65,7 @@ function AppContent() {
       const list = await api.listModels();
       setModels(list);
     } catch { /* ignore */ }
+    setModelsLoading(false);
   }, []);
 
   useEffect(() => {
@@ -176,7 +178,7 @@ function AppContent() {
           </ErrorBoundary>
         ) : view === 'catalog' ? (
           <ErrorBoundary>
-            <ModelCatalog models={models} onSelect={handleSelectModel} />
+            <ModelCatalog models={models} onSelect={handleSelectModel} loading={modelsLoading} />
           </ErrorBoundary>
         ) : view === 'voice' ? (
           <ErrorBoundary>
@@ -214,7 +216,7 @@ function AppContent() {
           </ErrorBoundary>
         ) : view === 'voicechat' ? (
           <ErrorBoundary>
-            <VoiceChatView />
+            <VoiceChatView models={models} onStart={handleStart} />
           </ErrorBoundary>
         ) : view === 'planner' ? (
           <ErrorBoundary>

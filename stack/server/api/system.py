@@ -60,6 +60,12 @@ _health_cache_ts: float = 0
 _HEALTH_CACHE_TTL = 10.0
 
 
+def invalidate_health_cache():
+    global _health_cache, _health_cache_ts
+    _health_cache = None
+    _health_cache_ts = 0
+
+
 async def _probe_service(svc, client: httpx.AsyncClient) -> ServiceHealthCheck:
     """Probe a single service's health endpoint."""
     info = _supervisor.get_info(svc.id)
@@ -263,11 +269,13 @@ async def start_model(model_id: str):
             info = await _supervisor.start_model(model, model.estimated_vram)
         endpoint = f"http://localhost:{info.port}"
         await _db.update_status(model_id, ModelStatus.RUNNING, endpoint)
+        invalidate_health_cache()
         updated = await _db.get_model(model_id)
         return {"status": "started", "model": updated}
     except Exception as e:
         _arbiter.release(model_id)
         await _db.update_status(model_id, ModelStatus.ERROR)
+        invalidate_health_cache()
         raise HTTPException(500, f"Failed to start model: {e}")
 
 
@@ -282,6 +290,7 @@ async def stop_model(model_id: str):
     await _supervisor.stop_model(model_id)
     _arbiter.release(model_id)
     await _db.update_status(model_id, ModelStatus.AVAILABLE)
+    invalidate_health_cache()
     return {"status": "stopped", "model_id": model_id}
 
 

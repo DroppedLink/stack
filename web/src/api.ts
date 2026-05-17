@@ -1,4 +1,4 @@
-import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry, Template, ConfigResponse, ConfigUpdateRequest } from './types';
+import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry, Template, ConfigResponse, ConfigUpdateRequest, Conversation, ConversationMessage } from './types';
 
 const BASE = '/api/v1';
 
@@ -193,5 +193,24 @@ export const api = {
   reloadConfig: () =>
     request<{ status: string; config: ConfigResponse }>('/system/config/reload', {
       method: 'POST',
+    }),
+
+  listConversations: (category?: string) =>
+    request<Conversation[]>(`/conversations${category ? '?category=' + category : ''}`),
+  createConversation: (id: string, title: string, category: string) =>
+    request<Conversation>('/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, title, category }),
+    }),
+  getConversation: (id: string) =>
+    request<Conversation>(`/conversations/${id}`),
+  deleteConversation: (id: string) =>
+    request<{ status: string }>(`/conversations/${id}`, { method: 'DELETE' }),
+  saveMessage: (conversationId: string, role: string, content: string, reasoning?: string, audioUrl?: string) =>
+    request<ConversationMessage>(`/conversations/${conversationId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role, content, reasoning: reasoning || null, audio_url: audioUrl || null }),
     }),
 };

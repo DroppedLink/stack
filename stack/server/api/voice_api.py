@@ -6,6 +6,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from stack.config import StackConfig
+from stack.server.api.voice import MAX_AUDIO_SIZE, MAX_TEXT_SIZE
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
 from stack.server.api.auth import require_api_key
@@ -81,6 +82,9 @@ async def external_synthesize(req: SynthesizeRequest):
     if not endpoint:
         raise HTTPException(409, "F5-TTS service is not running")
 
+    if len(req.text) > MAX_TEXT_SIZE:
+        raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
+
     # Apply pronunciation dictionary
     text = await _db.apply_pronunciations(req.text)
 
@@ -134,6 +138,9 @@ async def external_synthesize(req: SynthesizeRequest):
 
 @router.post("/transcribe")
 async def external_transcribe(audio: bytes, language: str | None = None):
+    if len(audio) > MAX_AUDIO_SIZE:
+        raise HTTPException(413, f"Audio exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
+
     # Auto-start Whisper STT if needed
     if _config and _arbiter:
         success, _was_running, err = await ensure_service_running(

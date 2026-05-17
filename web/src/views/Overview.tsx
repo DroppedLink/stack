@@ -47,6 +47,7 @@ export function Overview({
     );
     if (!match) return { status: 'stopped' as const, modelId: null as string | null };
     if (match.status === 'running') return { status: 'running' as const, modelId: match.id };
+    if (match.status === 'loading') return { status: 'loading' as const, modelId: match.id };
     if (match.status === 'error') return { status: 'error' as const, modelId: match.id };
     return { status: 'stopped' as const, modelId: match.id };
   };
@@ -80,12 +81,14 @@ export function Overview({
         {SERVICES.map((svc) => {
           const { status: s, modelId } = serviceState(svc);
           const dotColor = s === 'running' ? 'bg-emerald-500 dark:bg-emerald-400'
+            : s === 'loading' ? 'bg-amber-500 dark:bg-amber-400 animate-pulse'
             : s === 'error' ? 'bg-red-500 dark:bg-red-400' : 'bg-gray-400 dark:bg-gray-600';
-          const label = s === 'running' ? 'Running' : s === 'error' ? 'Error' : 'Stopped';
+          const label = s === 'running' ? 'Running' : s === 'loading' ? 'Loading...' : s === 'error' ? 'Error' : 'Stopped';
+          const isClickable = modelId && s !== 'loading';
           return (
             <button key={svc.id} onClick={() => modelId && (s === 'running' ? onStop(modelId) : onStart(modelId))}
               className="flex flex-col items-center gap-2 rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 hover:border-blue-500/40 transition-colors disabled:opacity-40"
-              disabled={!modelId}>
+              disabled={!isClickable}>
               <span className="text-sm font-semibold">{svc.name}</span>
               <div className={`h-2.5 w-2.5 rounded-full ${dotColor}`} />
               <span className="text-xs text-gray-500 dark:text-gray-400">{label}</span>

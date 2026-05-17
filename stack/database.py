@@ -135,6 +135,28 @@ CREATE TABLE IF NOT EXISTS templates (
 )
 """
 
+CREATE_CONVERSATIONS = """
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'chat',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)
+"""
+
+CREATE_CONVERSATION_MESSAGES = """
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    reasoning TEXT,
+    audio_url TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)
+"""
+
 
 class Database:
     def __init__(self, db_path: str = "stack.db"):
@@ -154,6 +176,8 @@ class Database:
             await self._conn.execute(CREATE_MUSIC_HISTORY)
             await self._conn.execute(CREATE_ACTIVITY_LOG)
             await self._conn.execute(CREATE_TEMPLATES)
+            await self._conn.execute(CREATE_CONVERSATIONS)
+            await self._conn.execute(CREATE_CONVERSATION_MESSAGES)
             # Migrate music_history: add columns added after initial schema
             for col, ddl in [
                 ("caption", "TEXT DEFAULT ''"),
@@ -853,3 +877,95 @@ class Database:
             "usage_count": row["usage_count"],
             "pinned": bool(row["pinned"]),
         }
+
+    # --- Conversations ---
+
+    async def create_conversation(self, conversation_id: str, title: str,
+                                  category: str = "chat"):
+        now = datetime.now(timezone.utc).isoformat()
+        await self._conn.execute(
+            """INSERT INTO conversations (id, title, category, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (conversation_id, title, category, now, now),
+        )
+        await self._conn.commit()
+        return {
+            "id": conversation_id, "title": title, "category": category,
+            "created_at": now, "updated_at": now, "messages": [],
+        }
+
+    async def list_conversations(self, category: str | None = None) -> list[dict]:
+        if category:
+            cursor = await self._conn.execute(
+                "SELECT * FROM conversations WHERE category = ? ORDER BY updated_at DESC",
+                (category,),
+            )
+        else:
+            cursor = await self._conn.execute(
+                "SELECT * FROM conversations ORDER BY updated_at DESC"
+            )
+        rows = await cursor.fetchall()
+        return [
+            {
+                "id": r["id"], "title": r["title"], "category": r["category"],
+                "created_at": r["created_at"], "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    async def get_conversation(self, conversation_id: str) -> dict | None:
+        cursor = await self._conn.execute(
+            "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+        )
+        row = await cursor.fetchone()
+        if not row:
+            return None
+        msg_cursor = await self._conn.execute(
+            "SELECT * FROM conversation_messages WHERE conversation_id = ? ORDER BY id",
+            (conversation_id,),
+        )
+        msg_rows = await msg_cursor.fetchall()
+        messages = [
+            {
+                "id": m["id"], "role": m["role"], "content": m["content"],
+                "reasoning": m["reasoning"], "audio_url": m["audio_url"],
+                "created_at": m["created_at"],
+            }
+            for m in msg_rows
+        ]
+        return {
+            "id": row["id"], "title": row["title"], "category": row["category"],
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "messages": messages,
+        }
+
+    async def save_message(self, conversation_id: str, role: str, content: str,
+                           reasoning: str | None = None,
+                           audio_url: str | None = None) -> dict:
+        now = datetime.now(timezone.utc).isoformat()
+        cursor = await self._conn.execute(
+            """INSERT INTO conversation_messages
+               (conversation_id, role, content, reasoning, audio_url, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (conversation_id, role, content, reasoning, audio_url, now),
+        )
+        await self._conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+            (now, conversation_id),
+        )
+        await self._conn.commit()
+        return {
+            "id": cursor.lastrowid, "conversation_id": conversation_id,
+            "role": role, "content": content, "reasoning": reasoning,
+            "audio_url": audio_url, "created_at": now,
+        }
+
+    async def delete_conversation(self, conversation_id: str):
+        await self._conn.execute(
+            "DELETE FROM conversation_messages WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        await self._conn.execute(
+            "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+        )
+        await self._conn.commit()

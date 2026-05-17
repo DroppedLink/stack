@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { PronunciationEntry } from '../types';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 export function PronunciationDict() {
   const [entries, setEntries] = useState<PronunciationEntry[]>([]);
@@ -9,6 +10,7 @@ export function PronunciationDict() {
   const [newReplacement, setNewReplacement] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [editWord, setEditWord] = useState('');
   const [editReplacement, setEditReplacement] = useState('');
   const [editDesc, setEditDesc] = useState('');
@@ -65,8 +67,8 @@ export function PronunciationDict() {
   };
 
   const del = async (id: string) => {
-    if (!confirm('Delete this entry?')) return;
     await api.deletePronunciation(id);
+    setDeleteTarget(null);
     load();
   };
 
@@ -119,13 +121,22 @@ export function PronunciationDict() {
                 {e.description && <span className="text-[10px] text-gray-600 flex-1 truncate">{e.description}</span>}
                 <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity ml-auto shrink-0">
                   <button onClick={() => startEdit(e)} className="text-[10px] text-gray-600 hover:text-indigo-400 px-1">Edit</button>
-                  <button onClick={() => del(e.id)} className="text-[10px] text-gray-600 hover:text-red-400 px-1">Delete</button>
+                  <button onClick={() => setDeleteTarget(e.id)} className="text-[10px] text-gray-600 hover:text-red-400 px-1">Delete</button>
                 </div>
               </>
             )}
           </div>
         ))}
       </div>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="Delete Pronunciation"
+        message="This pronunciation entry will be permanently removed."
+        confirmLabel="Delete"
+        variant="danger"
+        onConfirm={() => deleteTarget && del(deleteTarget)}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }

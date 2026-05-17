@@ -24,6 +24,7 @@ from stack.server.api.voice import router as voice_router, init_voice, _voices_d
 from stack.server.api.voice_api import init_voice_api, router as voice_api_router
 from stack.server.api.music import router as music_router, init_music
 from stack.server.api.templates import router as templates_router, init_templates
+from stack.server.api.conversations import router as conversations_router, init_conversations
 from stack.server.ws.handler import ConnectionManager, StateBroadcaster
 
 logger = logging.getLogger("stack")
@@ -89,6 +90,7 @@ async def lifespan(app: FastAPI):
     init_voice(supervisor, config, db, arbiter)
     init_music(supervisor, config, db, arbiter)
     init_templates(db)
+    init_conversations(db)
     init_voice_api(supervisor, db, _voices_dir(), config, arbiter)
     init_auth(config.api_keys)
 
@@ -134,6 +136,7 @@ app.include_router(services_router, prefix="/api/v1")
 app.include_router(voice_router, prefix="/api/v1")
 app.include_router(music_router, prefix="/api/v1")
 app.include_router(templates_router, prefix="/api/v1")
+app.include_router(conversations_router, prefix="/api/v1")
 app.include_router(voice_api_router)
 
 # LLM proxy — forwards /api/v1/llm/* to the LLM proxy on port 8000

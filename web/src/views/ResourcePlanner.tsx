@@ -12,6 +12,7 @@ export function ResourcePlanner({
   const [wanted, setWanted] = useState<ModelInfo[]>([]);
   const [planResult, setPlanResult] = useState<EvaluateResponse | null>(null);
   const [executing, setExecuting] = useState(false);
+  const [evaluating, setEvaluating] = useState(false);
 
   const available = models.filter((m) => m.status === 'available');
   const totalRequired = wanted.reduce((sum, m) => sum + m.estimated_vram, 0);
@@ -29,12 +30,14 @@ export function ResourcePlanner({
   async function evaluatePlan() {
     if (wanted.length === 0) return;
     setPlanResult(null);
+    setEvaluating(true);
     try {
-      // Evaluate each model individually
       const result = await api.evaluate(wanted[0].id);
       setPlanResult(result);
     } catch {
       alert('Failed to evaluate');
+    } finally {
+      setEvaluating(false);
     }
   }
 
@@ -124,9 +127,10 @@ export function ResourcePlanner({
         <div className="flex items-center gap-3">
           <button
             onClick={evaluatePlan}
-            className="rounded px-4 py-2 text-sm bg-gray-800 border border-gray-700 hover:border-gray-600 transition-colors"
+            disabled={evaluating}
+            className="rounded px-4 py-2 text-sm bg-gray-800 border border-gray-700 hover:border-gray-600 transition-colors disabled:opacity-50"
           >
-            Evaluate Plan
+            {evaluating ? 'Evaluating...' : 'Evaluate Plan'}
           </button>
           <button
             onClick={executePlan}
@@ -139,6 +143,14 @@ export function ResourcePlanner({
       )}
 
       {/* Evaluation result */}
+      {evaluating && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-4 animate-pulse">
+          <div className="flex items-center gap-3">
+            <div className="h-4 w-4 rounded-full border-2 border-amber-500 border-t-transparent animate-spin" />
+            <span className="text-sm text-amber-600 dark:text-amber-400">Evaluating resource plan...</span>
+          </div>
+        </div>
+      )}
       {planResult && (
         <div className={`rounded-lg border p-4 ${planResult.feasible ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-red-500/30 bg-red-500/5'}`}>
           <div className="font-medium">

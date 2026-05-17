@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import type { Template } from '../types';
 import { api } from '../api';
 import { useToast } from '../components/Toast';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 type Category = 'all' | 'chat' | 'music' | 'voice';
 
@@ -15,6 +16,7 @@ export function TemplatesView({ onUseTemplate }: Props) {
   const [modal, setModal] = useState<'create' | 'edit' | null>(null);
   const [editTarget, setEditTarget] = useState<Template | null>(null);
   const [form, setForm] = useState({ name: '', category: 'chat' as string, description: '' });
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const { addToast } = useToast();
 
   const load = async () => {
@@ -41,8 +43,8 @@ export function TemplatesView({ onUseTemplate }: Props) {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('Delete this template?')) return;
     try { await api.deleteTemplate(id); addToast('Template deleted', 'success'); load(); } catch { addToast('Failed to delete', 'error'); }
+    setDeleteTarget(null);
   };
 
   const handleUse = async (t: Template) => {
@@ -98,13 +100,22 @@ export function TemplatesView({ onUseTemplate }: Props) {
                 <div className="mt-3 flex gap-1.5">
                   <button onClick={() => handleUse(t)} className="rounded bg-blue-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-blue-700">Use</button>
                   <button onClick={() => openEdit(t)} className="rounded border border-gray-200 dark:border-gray-600 px-2 py-1 text-[11px] text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700">Edit</button>
-                  <button onClick={() => handleDelete(t.id)} className="rounded border border-gray-200 dark:border-gray-600 px-2 py-1 text-[11px] text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30">Delete</button>
+                  <button onClick={() => setDeleteTarget(t.id)} className="rounded border border-gray-200 dark:border-gray-600 px-2 py-1 text-[11px] text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30">Delete</button>
                 </div>
               </div>
             ))}
           </div>
         )}
       </div>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="Delete Template"
+        message="This template will be permanently deleted. This action cannot be undone."
+        confirmLabel="Delete"
+        variant="danger"
+        onConfirm={() => deleteTarget && handleDelete(deleteTarget)}
+        onCancel={() => setDeleteTarget(null)}
+      />
       {modal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={() => { setModal(null); setEditTarget(null); }}>
           <div className="w-96 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-5 shadow-xl" onClick={e => e.stopPropagation()}>

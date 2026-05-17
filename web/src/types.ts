@@ -275,3 +275,21 @@ export interface ConfigUpdateRequest {
   builtin_services?: ConfigService[];
 }
 
+export interface Conversation {
+  id: string;
+  title: string;
+  category: string;
+  created_at: string;
+  updated_at: string;
+  messages?: ConversationMessage[];
+}
+
+export interface ConversationMessage {
+  id: number;
+  role: string;
+  content: string;
+  reasoning: string | null;
+  audio_url: string | null;
+  created_at: string;
+}
+

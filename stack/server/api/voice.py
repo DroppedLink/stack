@@ -29,6 +29,9 @@ from stack.server.api.services import _get_service_endpoint
 
 router = APIRouter()
 
+MAX_AUDIO_SIZE = 50 * 1024 * 1024
+MAX_TEXT_SIZE = 100_000
+
 _supervisor: Supervisor | None = None
 _config: StackConfig | None = None
 _db: Database | None = None
@@ -73,6 +76,10 @@ async def transcribe_audio(
     file: UploadFile = File(...),
     language: str | None = Form(default=None),
 ):
+    audio_bytes = await file.read()
+    if len(audio_bytes) > MAX_AUDIO_SIZE:
+        raise HTTPException(413, f"Audio file exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
+
     # Auto-start Whisper STT if needed
     success, was_running, err = await ensure_service_running(
         "whisper-stt", _supervisor, _db, _config, _arbiter,
@@ -87,7 +94,7 @@ async def transcribe_audio(
     async with httpx.AsyncClient(timeout=120) as client:
         resp = await client.post(
             f"{endpoint}/v1/audio/transcriptions",
-            files={"file": (file.filename, await file.read(), file.content_type)},
+            files={"file": (file.filename, audio_bytes, file.content_type)},
             data={"language": language} if language else {},
         )
         result = resp.json()
@@ -142,6 +149,8 @@ async def voice_conversation(
         raise HTTPException(503, "Whisper STT service failed to start")
 
     audio_bytes = await audio.read()
+    if len(audio_bytes) > MAX_AUDIO_SIZE:
+        raise HTTPException(413, f"Audio file exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
             stt_resp = await client.post(
@@ -235,6 +244,8 @@ async def voice_conversation(
     voice_filename = "ref.wav"
     if voice:
         voice_bytes = await voice.read()
+        if len(voice_bytes) > MAX_AUDIO_SIZE:
+            raise HTTPException(413, f"Voice reference exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
         voice_filename = voice.filename or "ref.wav"
 
     try:
@@ -364,6 +375,9 @@ async def synthesize_speech(
     if not endpoint:
         raise HTTPException(503, "F5-TTS service failed to start")
 
+    if len(text) > MAX_TEXT_SIZE:
+        raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
+
     text = await _db.apply_pronunciations(text)
 
     if preset_id and not ref_audio:
@@ -377,10 +391,16 @@ async def synthesize_speech(
                 ref_audio_file = open(audio_path, "rb")
                 ref_audio = UploadFile(file=ref_audio_file, filename=preset["file"])
 
+    ref_audio_bytes_data = None
+    if ref_audio:
+        ref_audio_bytes_data = await ref_audio.read()
+        if len(ref_audio_bytes_data) > MAX_AUDIO_SIZE:
+            raise HTTPException(413, f"Reference audio exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
+
     async with httpx.AsyncClient(timeout=120) as client:
         files = {}
-        if ref_audio:
-            files["ref_audio"] = (ref_audio.filename, await ref_audio.read(), ref_audio.content_type)
+        if ref_audio_bytes_data:
+            files["ref_audio"] = (ref_audio.filename, ref_audio_bytes_data, ref_audio.content_type)
         data = {
             "text": text, "ref_text": ref_text, "speed": str(speed),
             "cfg_strength": str(cfg_strength), "nfe_step": str(nfe_step),
@@ -779,6 +799,9 @@ async def synthesize_markup(req: MarkupSynthesizeRequest):
     if not endpoint:
         raise HTTPException(503, "F5-TTS service failed to start")
 
+    if len(req.text) > MAX_TEXT_SIZE:
+        raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
+
     text = await _db.apply_pronunciations(req.text)
     segments = parse_markup(text)
 
@@ -1079,6 +1102,9 @@ async def synthesize_stream(
     if not endpoint:
         raise HTTPException(503, "F5-TTS service failed to start")
 
+    if len(text) > MAX_TEXT_SIZE:
+        raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
+
     text = await _db.apply_pronunciations(text)
 
     ref_audio_bytes = None
@@ -1136,6 +1162,10 @@ async def ws_tts_stream(ws: WebSocket):
             text = msg.get("text", "").strip()
             if not text:
                 await ws.send_json({"type": "error", "message": "No text provided"})
+                continue
+
+            if len(text) > MAX_TEXT_SIZE:
+                await ws.send_json({"type": "error", "message": f"Text exceeds {MAX_TEXT_SIZE:,} character limit"})
                 continue
 
             endpoint = _get_service_endpoint("f5-tts")

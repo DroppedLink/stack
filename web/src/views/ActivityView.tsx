@@ -108,7 +108,28 @@ export function ActivityView() {
 
       {/* Timeline */}
       {loading && activities.length === 0 ? (
-        <div className="py-20 text-center text-gray-500">Loading activity...</div>
+        <div className="space-y-8">
+          <div>
+            <div className="mb-3 flex items-center gap-3">
+              <div className="h-3 w-16 rounded bg-gray-800 animate-pulse" />
+              <div className="h-px flex-1 bg-gray-800" />
+            </div>
+            <div className="relative ml-3 border-l-2 border-gray-800 pl-6 space-y-1">
+              {[0, 1, 2, 3, 4].map((i) => (
+                <div key={i} className="rounded-lg p-3 animate-pulse">
+                  <div className="flex items-start gap-3">
+                    <div className="h-4 w-4 rounded bg-gray-800" />
+                    <div className="flex-1 space-y-2">
+                      <div className="h-3.5 w-48 rounded bg-gray-800" />
+                      <div className="h-2.5 w-32 rounded bg-gray-800" />
+                    </div>
+                    <div className="h-3 w-12 rounded bg-gray-800" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       ) : activities.length === 0 ? (
         <div className="py-20 text-center">
           <div className="text-4xl mb-3 text-gray-600">{'⏳'}</div>
