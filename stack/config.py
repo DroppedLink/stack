@@ -155,8 +155,16 @@ def save_config(cfg: StackConfig, path: str | Path = "config.yaml") -> None:
 
 def load_config(path: str | Path = "config.yaml") -> StackConfig:
     path = Path(path)
+
+    # API keys from env var are always available, even without a config file
+    api_keys_env = os.environ.get("STACK_API_KEYS")
+    if api_keys_env:
+        api_keys = [k.strip() for k in api_keys_env.split(",") if k.strip()]
+    else:
+        api_keys = None  # sentinel: will be filled from YAML or default to []
+
     if not path.exists():
-        return StackConfig()
+        return StackConfig(api_keys=api_keys if api_keys is not None else [])
 
     with open(path) as f:
         raw = yaml.safe_load(f) or {}
@@ -175,6 +183,10 @@ def load_config(path: str | Path = "config.yaml") -> StackConfig:
         BuiltinService(**svc) for svc in raw.get("services", [])
     ]
 
+    # API keys: env var takes precedence over config file
+    if api_keys is None:
+        api_keys = raw.get("api_keys", [])
+
     return StackConfig(
         server=server,
         memory=memory,
@@ -182,5 +194,5 @@ def load_config(path: str | Path = "config.yaml") -> StackConfig:
         model_defaults=defaults,
         model_overrides=overrides,
         builtin_services=services,
-        api_keys=raw.get("api_keys", []),
+        api_keys=api_keys,
     )

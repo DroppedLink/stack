@@ -63,3 +63,24 @@ def test_log_level_defaults_to_info():
     setup_logging()
     root = logging.getLogger()
     assert root.level == logging.INFO
+
+
+def test_api_keys_from_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("STACK_API_KEYS", "key-one,key-two")
+    cfg = load_config(tmp_path / "nonexistent.yaml")
+    assert cfg.api_keys == ["key-one", "key-two"]
+
+
+def test_api_keys_from_yaml_fallback(tmp_path):
+    yaml_file = tmp_path / "config.yaml"
+    yaml_file.write_text("api_keys:\n  - yaml-key\n")
+    cfg = load_config(yaml_file)
+    assert cfg.api_keys == ["yaml-key"]
+
+
+def test_api_keys_env_overrides_yaml(monkeypatch, tmp_path):
+    monkeypatch.setenv("STACK_API_KEYS", "env-key")
+    yaml_file = tmp_path / "config.yaml"
+    yaml_file.write_text("api_keys:\n  - yaml-key\n")
+    cfg = load_config(yaml_file)
+    assert cfg.api_keys == ["env-key"]
