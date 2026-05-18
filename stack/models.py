@@ -497,3 +497,17 @@ class ConfigUpdateRequest(BaseModel):
     registry: ConfigRegistryResponse | None = None
     builtin_services: list[ConfigServiceResponse] | None = None
 
+
+class HealthzCheck(BaseModel):
+    name: str
+    healthy: bool
+    detail: str = ""
+
+
+class HealthzResponse(BaseModel):
+    status: str  # "ok" or "degraded"
+    uptime_seconds: float
+    checks: list[HealthzCheck]
+    services_running: int
+    services_total: int
+

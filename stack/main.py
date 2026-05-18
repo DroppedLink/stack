@@ -12,6 +12,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from stack.config import load_config
 from stack.core.arbiter import Arbiter
+from stack.core.health import compute_health
 from stack.core.logging import setup_logging
 from stack.core.registry import Registry
 from stack.core.request_context import request_id
@@ -202,6 +203,28 @@ async def websocket_endpoint(ws: WebSocket):
             await ws.receive_text()
     except WebSocketDisconnect:
         manager.disconnect(ws)
+
+
+@app.get("/healthz")
+async def healthz():
+    arbiter = app.state.arbiter
+    supervisor = app.state.supervisor
+    db = app.state.db
+
+    arbiter_ok = arbiter is not None
+    supervisor_ok = supervisor is not None
+    db_ok = db is not None and db._conn is not None
+
+    services_running = len(supervisor.processes) if supervisor else 0
+    services_total = len(app.state.config.builtin_services) if hasattr(app.state, "config") else 0
+
+    result = compute_health(arbiter_ok, supervisor_ok, db_ok, services_running, services_total)
+    status_code = 200 if result.status == "ok" else 503
+    return Response(
+        content=result.model_dump_json(),
+        status_code=status_code,
+        media_type="application/json",
+    )
 
 
 # Serve built frontend if it exists
