@@ -18,3 +18,15 @@ build/
 dist/
 *.pyc
 .serena/
+.env
+
+# Build artifacts
+web_static/
+
+# Vite temp files
+.vite/
+
+# Generated audio outputs
+*.mp3
+*.ogg
+*.flac
