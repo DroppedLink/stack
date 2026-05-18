@@ -51,7 +51,11 @@ class MigrationRunner:
             for statement in sql.split(";"):
                 statement = statement.strip()
                 if statement:
-                    await self._conn.execute(statement)
+                    try:
+                        await self._conn.execute(statement)
+                    except aiosqlite.OperationalError as e:
+                        if "duplicate column" not in str(e).lower():
+                            raise
             await self._conn.execute(
                 "INSERT INTO _schema_migrations (version) VALUES (?)",
                 (version,),

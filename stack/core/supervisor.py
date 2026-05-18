@@ -241,6 +241,18 @@ class Supervisor:
         return False
 
     @staticmethod
+    async def _probe_port_with_client(client, port: int, path: str = "/health") -> bool:
+        """HTTP GET a port using an existing httpx client."""
+        for host in ("127.0.0.1", "localhost"):
+            try:
+                resp = await client.get(f"http://{host}:{port}{path}")
+                if resp.status_code < 500:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
     def _pid_alive(pid: int) -> bool:
         try:
             os.kill(pid, 0)
@@ -471,12 +483,16 @@ class Supervisor:
         self, model_id: str, port: int, timeout_s: float = 60.0
     ) -> bool:
         """Poll a service's health endpoint until it responds or times out."""
+        import httpx
         deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if await self._probe_port(port):
-                logger.info("Service %s is ready on port %d", model_id, port)
-                return True
-            await asyncio.sleep(2)
+        async with httpx.AsyncClient(timeout=3) as client:
+            while time.monotonic() < deadline:
+                if self.shutdown_event.is_set():
+                    return False
+                if await self._probe_port_with_client(client, port):
+                    logger.info("Service %s is ready on port %d", model_id, port)
+                    return True
+                await asyncio.sleep(2)
         logger.warning("Service %s did not become ready within %.0fs", model_id, timeout_s)
         return False
 
