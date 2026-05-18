@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 import uuid
@@ -29,6 +30,18 @@ from stack.server.api.conversations import router as conversations_router, init_
 from stack.server.ws.handler import ConnectionManager, StateBroadcaster
 
 logger = logging.getLogger("stack")
+
+
+def _error_json(status_code: int, error: str, detail: str) -> Response:
+    return Response(
+        content=json.dumps({
+            "error": error,
+            "detail": detail,
+            "request_id": request_id.get() or "",
+        }),
+        status_code=status_code,
+        media_type="application/json",
+    )
 
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
@@ -132,6 +145,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Stack", version="0.1.0", lifespan=lifespan)
 app.add_middleware(RequestIDMiddleware)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
+    return _error_json(500, "internal_error", str(exc))
+
+
 app.include_router(system_router, prefix="/api/v1")
 app.include_router(services_router, prefix="/api/v1")
 app.include_router(voice_router, prefix="/api/v1")
@@ -157,7 +178,6 @@ async def llm_proxy(request: Request, path: str):
     headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host",)}
     body = await request.body()
     try:
-        import json
         is_stream = body and json.loads(body).get("stream", False)
     except (json.JSONDecodeError, ValueError):
         is_stream = False
