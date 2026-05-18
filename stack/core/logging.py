@@ -31,9 +31,12 @@ class StructuredFormatter(logging.Formatter):
 
 def setup_logging() -> None:
     """Apply the structured formatter to the root logger."""
+    import os
+    level_name = os.environ.get("STACK_LOG_LEVEL", "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
     root = logging.getLogger()
     handler = logging.StreamHandler()
     handler.setFormatter(StructuredFormatter())
     root.handlers.clear()
     root.addHandler(handler)
-    root.setLevel(logging.INFO)
+    root.setLevel(level)

@@ -1,6 +1,9 @@
+import os
+import logging
 from pathlib import Path
 
 from stack.config import load_config, StackConfig
+from stack.core.logging import setup_logging
 
 
 def test_load_defaults_when_no_file(tmp_path):
@@ -45,3 +48,18 @@ models:
     assert cfg.model_defaults.priority == 3
     assert "my-model" in cfg.model_overrides
     assert cfg.model_overrides["my-model"].max_context == 8192
+
+
+def test_log_level_from_env(monkeypatch):
+    monkeypatch.setenv("STACK_LOG_LEVEL", "DEBUG")
+    setup_logging()
+    root = logging.getLogger()
+    assert root.level == logging.DEBUG
+
+
+def test_log_level_defaults_to_info():
+    # Ensure env var is not set
+    os.environ.pop("STACK_LOG_LEVEL", None)
+    setup_logging()
+    root = logging.getLogger()
+    assert root.level == logging.INFO
