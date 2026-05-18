@@ -391,6 +391,10 @@ class Supervisor:
                 status="success",
                 metadata={"port": port},
             )
+        # Wait for the service to become ready
+        ready = await self._wait_for_ready(model.id, port)
+        if not ready:
+            logger.warning("Model %s started but not ready; will be monitored by crash recovery", model.id)
         return info
 
     async def start_service(
@@ -445,6 +449,10 @@ class Supervisor:
                 status="success",
                 metadata={"port": port, "runner": service.runner},
             )
+        # Wait for the service to become ready
+        ready = await self._wait_for_ready(service.id, port)
+        if not ready:
+            logger.warning("Service %s started but not ready; will be monitored by crash recovery", service.id)
         return info
 
     async def _read_stream(self, stream, buffer, model_id):
@@ -458,6 +466,19 @@ class Supervisor:
                 self._trim_buffer(buffer)
         except Exception:
             pass
+
+    async def _wait_for_ready(
+        self, model_id: str, port: int, timeout_s: float = 60.0
+    ) -> bool:
+        """Poll a service's health endpoint until it responds or times out."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if await self._probe_port(port):
+                logger.info("Service %s is ready on port %d", model_id, port)
+                return True
+            await asyncio.sleep(2)
+        logger.warning("Service %s did not become ready within %.0fs", model_id, timeout_s)
+        return False
 
     @staticmethod
     def _trim_buffer(buffer: deque):
