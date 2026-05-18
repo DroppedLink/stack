@@ -5,6 +5,7 @@ import aiosqlite
 
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 
 from stack.models import (
     Backend,
@@ -14,149 +15,6 @@ from stack.models import (
     ModelType,
     PronunciationEntry,
 )
-
-CREATE_TABLE = """
-CREATE TABLE IF NOT EXISTS models (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    type TEXT NOT NULL,
-    path TEXT NOT NULL,
-    backend TEXT NOT NULL,
-    size_disk INTEGER DEFAULT 0,
-    estimated_vram INTEGER DEFAULT 0,
-    quantization TEXT DEFAULT '',
-    parameters TEXT DEFAULT '',
-    status TEXT DEFAULT 'available',
-    endpoint TEXT DEFAULT '',
-    priority INTEGER DEFAULT 5,
-    capabilities TEXT DEFAULT '[]'
-)
-"""
-
-CREATE_GENERATION_HISTORY = """
-CREATE TABLE IF NOT EXISTS generation_history (
-    id TEXT PRIMARY KEY,
-    text TEXT NOT NULL,
-    preset_id TEXT,
-    ref_text TEXT DEFAULT '',
-    params TEXT DEFAULT '{}',
-    audio_path TEXT,
-    created_at TEXT NOT NULL,
-    starred INTEGER DEFAULT 0,
-    duration_seconds REAL DEFAULT 0,
-    tags TEXT DEFAULT '[]'
-)
-"""
-
-CREATE_PRONUNCIATION_DICT = """
-CREATE TABLE IF NOT EXISTS pronunciation_dict (
-    id TEXT PRIMARY KEY,
-    word TEXT NOT NULL UNIQUE,
-    replacement TEXT NOT NULL,
-    description TEXT DEFAULT '',
-    created_at TEXT NOT NULL
-)
-"""
-
-CREATE_AMBIENT_TRACKS = """
-CREATE TABLE IF NOT EXISTS ambient_tracks (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    category TEXT DEFAULT '',
-    file_path TEXT NOT NULL,
-    duration_seconds REAL DEFAULT 0,
-    volume REAL DEFAULT 0.3,
-    created_at TEXT NOT NULL
-)
-"""
-
-CREATE_MUSIC_PRESETS = """
-CREATE TABLE IF NOT EXISTS music_presets (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    title TEXT DEFAULT '',
-    lyrics TEXT DEFAULT '',
-    genre TEXT DEFAULT '',
-    sub_style TEXT DEFAULT '',
-    tempo TEXT DEFAULT '120',
-    mood TEXT DEFAULT '',
-    instrumentation TEXT DEFAULT '',
-    duration INTEGER DEFAULT 180,
-    language TEXT DEFAULT 'English',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-)
-"""
-
-CREATE_MUSIC_HISTORY = """
-CREATE TABLE IF NOT EXISTS music_history (
-    id TEXT PRIMARY KEY,
-    title TEXT DEFAULT '',
-    lyrics TEXT DEFAULT '',
-    genre TEXT DEFAULT '',
-    sub_style TEXT DEFAULT '',
-    tempo TEXT DEFAULT '120',
-    mood TEXT DEFAULT '',
-    instrumentation TEXT DEFAULT '',
-    duration INTEGER DEFAULT 180,
-    language TEXT DEFAULT 'English',
-    audio_path TEXT,
-    status TEXT DEFAULT 'pending',
-    created_at TEXT NOT NULL,
-    starred INTEGER DEFAULT 0,
-    tags TEXT DEFAULT '[]'
-)
-"""
-
-CREATE_ACTIVITY_LOG = """
-CREATE TABLE IF NOT EXISTS activity_log (
-    id TEXT PRIMARY KEY,
-    timestamp TEXT NOT NULL,
-    type TEXT NOT NULL,
-    title TEXT NOT NULL,
-    description TEXT,
-    service_id TEXT,
-    status TEXT DEFAULT 'info',
-    metadata TEXT
-)
-"""
-
-CREATE_TEMPLATES = """
-CREATE TABLE IF NOT EXISTS templates (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    category TEXT NOT NULL,
-    description TEXT,
-    config TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    usage_count INTEGER DEFAULT 0,
-    pinned INTEGER DEFAULT 0
-)
-"""
-
-CREATE_CONVERSATIONS = """
-CREATE TABLE IF NOT EXISTS conversations (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    category TEXT NOT NULL DEFAULT 'chat',
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-)
-"""
-
-CREATE_CONVERSATION_MESSAGES = """
-CREATE TABLE IF NOT EXISTS conversation_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    role TEXT NOT NULL,
-    content TEXT NOT NULL DEFAULT '',
-    reasoning TEXT,
-    audio_url TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-)
-"""
-
 
 class Database:
     def __init__(self, db_path: str = "stack.db"):
@@ -168,54 +26,25 @@ class Database:
             self._conn = await aiosqlite.connect(self.db_path)
             self._conn.row_factory = aiosqlite.Row
             await self._conn.execute("PRAGMA journal_mode=WAL")
-            await self._conn.execute(CREATE_TABLE)
-            await self._conn.execute(CREATE_GENERATION_HISTORY)
-            await self._conn.execute(CREATE_PRONUNCIATION_DICT)
-            await self._conn.execute(CREATE_AMBIENT_TRACKS)
-            await self._conn.execute(CREATE_MUSIC_PRESETS)
-            await self._conn.execute(CREATE_MUSIC_HISTORY)
-            await self._conn.execute(CREATE_ACTIVITY_LOG)
-            await self._conn.execute(CREATE_TEMPLATES)
-            await self._conn.execute(CREATE_CONVERSATIONS)
-            await self._conn.execute(CREATE_CONVERSATION_MESSAGES)
-            # Migrate music_history: add columns added after initial schema
-            for col, ddl in [
-                ("caption", "TEXT DEFAULT ''"),
-                ("vocal_description", "TEXT DEFAULT ''"),
-                ("key", "TEXT DEFAULT ''"),
-                ("time_signature", "TEXT DEFAULT '4/4'"),
-                ("instrumental", "INTEGER DEFAULT 0"),
-                ("inference_steps", "INTEGER DEFAULT 20"),
-                ("guidance_scale", "REAL DEFAULT 15.0"),
-                ("negative_prompt", "TEXT DEFAULT ''"),
-                ("solver", "TEXT DEFAULT 'heun'"),
-                ("bitrate", "TEXT DEFAULT '320k'"),
-                ("lora_name", "TEXT DEFAULT ''"),
-                ("lora_strength", "REAL DEFAULT 1.0"),
-            ]:
-                try:
-                    await self._conn.execute(f"ALTER TABLE music_history ADD COLUMN {col} {ddl}")
-                except aiosqlite.OperationalError:
-                    pass  # column already exists
-            # Same for music_presets
-            for col, ddl in [
-                ("caption", "TEXT DEFAULT ''"),
-                ("vocal_description", "TEXT DEFAULT ''"),
-                ("key", "TEXT DEFAULT ''"),
-                ("time_signature", "TEXT DEFAULT '4/4'"),
-                ("instrumental", "INTEGER DEFAULT 0"),
-                ("inference_steps", "INTEGER DEFAULT 20"),
-                ("guidance_scale", "REAL DEFAULT 15.0"),
-                ("negative_prompt", "TEXT DEFAULT ''"),
-                ("solver", "TEXT DEFAULT 'heun'"),
-                ("bitrate", "TEXT DEFAULT '320k'"),
-                ("lora_name", "TEXT DEFAULT ''"),
-                ("lora_strength", "REAL DEFAULT 1.0"),
-            ]:
-                try:
-                    await self._conn.execute(f"ALTER TABLE music_presets ADD COLUMN {col} {ddl}")
-                except aiosqlite.OperationalError:
-                    pass
+
+            # Run pending migrations
+            from stack.core.migrations import MigrationRunner
+            runner = MigrationRunner(self.db_path)
+            runner._conn = self._conn  # share connection
+            await runner.ensure_schema_table()
+            current = await runner.current_version()
+
+            migrations_dir = Path(__file__).parent / "migrations"
+            if migrations_dir.is_dir():
+                sql_files = sorted(migrations_dir.glob("*.sql"))
+                for sql_file in sql_files:
+                    try:
+                        version = int(sql_file.stem.split("_")[0])
+                    except (ValueError, IndexError):
+                        continue
+                    if version > current:
+                        await runner.apply(sql_file.read_text(), version)
+
             await self._conn.commit()
         except Exception:
             if self._conn:
