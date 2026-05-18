@@ -31,6 +31,12 @@ from stack.server.ws.handler import ConnectionManager, StateBroadcaster
 
 logger = logging.getLogger("stack")
 
+_shutting_down = False
+
+
+def _is_shutting_down() -> bool:
+    return _shutting_down
+
 
 def _error_json(status_code: int, error: str, detail: str) -> Response:
     return Response(
@@ -135,6 +141,9 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    global _shutting_down
+    _shutting_down = True
+    logger.info("Shutting down Stack...")
     await broadcaster.stop()
     await supervisor.stop_all()
     await supervisor.stop_monitor()
@@ -227,6 +236,12 @@ async def websocket_endpoint(ws: WebSocket):
 
 @app.get("/healthz")
 async def healthz():
+    if _is_shutting_down():
+        return Response(
+            content=json.dumps({"status": "shutting_down", "detail": "Server is shutting down"}),
+            status_code=503,
+            media_type="application/json",
+        )
     arbiter = app.state.arbiter
     supervisor = app.state.supervisor
     db = app.state.db
