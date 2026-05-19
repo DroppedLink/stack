@@ -142,7 +142,9 @@ def _get_llm_endpoint() -> tuple[str, str]:
     and forwards to vLLM on port 8888. The proxy is started automatically
     by the vLLM runner for the qwen-122b service.
     """
-    return "http://127.0.0.1:8000", "default"
+    svc = next((s for s in _config.builtin_services if s.id == "qwen-122b"), None)
+    model_name = svc.model_name if svc else "default"
+    return "http://127.0.0.1:8000", model_name
 
 
 @router.post("/voice/conversation")
