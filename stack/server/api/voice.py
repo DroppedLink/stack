@@ -484,7 +484,7 @@ async def get_preset_audio(preset_id: str):
     path = _voices_dir() / preset["file"]
     if not path.exists():
         raise HTTPException(404, f"Preset audio file not found")
-    return FileResponse(path, media_type="audio/wav", filename=preset["file"])
+    return FileResponse(path, media_type="audio/wav", filename=preset["file"], content_disposition_type="inline")
 
 
 @router.post("/voice/presets")
@@ -593,7 +593,7 @@ async def get_history_audio(gen_id: str):
         raise HTTPException(404, f"Generation '{gen_id}' not found")
     if not record.audio_path or not Path(record.audio_path).exists():
         raise HTTPException(404, "Audio file not found")
-    return FileResponse(record.audio_path, media_type="audio/wav", filename=f"{gen_id}.wav")
+    return FileResponse(record.audio_path, media_type="audio/wav", filename=f"{gen_id}.wav", content_disposition_type="inline")
 
 
 @router.patch("/voice/history/{gen_id}")

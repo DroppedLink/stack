@@ -273,7 +273,7 @@ async def get_generation_audio(gen_id: str):
     path = Path(gen.audio_path)
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
-    return FileResponse(str(path), media_type="audio/mpeg", filename=path.name)
+    return FileResponse(str(path), media_type="audio/mpeg", filename=path.name, content_disposition_type="inline")
 
 
 def _build_acestep_caption(config: MusicConfig) -> str:
@@ -511,7 +511,7 @@ async def get_sample_audio(sample_id: str):
     path = _SAMPLES_DIR / sample["filename"]
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
-    return FileResponse(str(path), media_type="audio/mpeg", filename=sample["filename"])
+    return FileResponse(str(path), media_type="audio/mpeg", filename=sample["filename"], content_disposition_type="inline")
 
 
 @router.delete("/music/samples/{sample_id}")
