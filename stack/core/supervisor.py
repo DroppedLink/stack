@@ -413,6 +413,7 @@ class Supervisor:
         self, service: BuiltinService, mem_budget: int
     ) -> ProcessInfo:
         port = self._resolve_port(service.id)
+        await self._reap_port_zombies(port)
         python = sys.executable
         cmd = [
             python, "-m", service.runner,
@@ -606,6 +607,27 @@ class Supervisor:
         for model_id in list(self.processes.keys()):
             await self.stop_model(model_id)
         self._clear_state()
+
+    @staticmethod
+    async def _reap_port_zombies(port: int):
+        """Kill any orphaned process holding a port before starting a new service."""
+        import subprocess
+        try:
+            result = subprocess.run(
+                ["lsof", "-ti", f":{port}"],
+                capture_output=True, text=True, timeout=5,
+            )
+            pids = [p for p in result.stdout.strip().split("\n") if p.strip()]
+            for pid_str in pids:
+                pid = int(pid_str.strip())
+                if pid != os.getpid():
+                    logger.warning("Reaping zombie on port %d (pid %d)", port, pid)
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
 
     @staticmethod
     def _get_pgid(pid: int) -> int | None:

@@ -118,6 +118,7 @@ async def _start_gradio(acestep_dir: Path, port: int, host: str):
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
+        preexec_fn=os.setpgrp,
     )
 
     async def _read_output():
