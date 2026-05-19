@@ -30,3 +30,6 @@ web_static/
 *.mp3
 *.ogg
 *.flac
+
+# Runtime state
+stack.state.json

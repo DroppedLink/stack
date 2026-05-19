@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ModelType(str, Enum):
@@ -87,17 +87,20 @@ class SystemStatus(BaseModel):
 
 
 class EvaluateRequest(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     action: str = "start"
     model_id: str
 
 
 class ConflictInfo(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     model_id: str
     memory_reclaim_gb: float
     priority: int
 
 
 class AlternativeInfo(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     model_id: str
     required_memory_gb: float
     feasible: bool
@@ -462,6 +465,7 @@ class ConfigRegistryResponse(BaseModel):
 
 
 class ConfigServiceResponse(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     id: str
     name: str
     type: str
@@ -477,6 +481,7 @@ class ConfigServiceResponse(BaseModel):
 
 
 class ConfigResponse(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     """Full config response returned by GET /system/config."""
     server: dict
     memory: ConfigMemoryResponse

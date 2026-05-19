@@ -186,7 +186,7 @@ async def proxy_request(request: Request, path: str, enable_thinking: bool | Non
                 resp_data = json.loads(result.body)
                 choices = resp_data.get("choices", [])
                 if choices:
-                    content = choices[0].get("message", {}).get("content", "")
+                    content = choices[0].get("message", {}).get("content") or ""
                     response_preview = content[:100]
                 usage = resp_data.get("usage", {})
                 prompt_tokens = usage.get("prompt_tokens", 0)

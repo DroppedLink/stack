@@ -118,6 +118,7 @@ _DEFAULT_SYSTEM_PROMPT = (
 )
 
 _LLM_PROXY_URL = "http://127.0.0.1:8000"
+_MODEL_NAME = "Intel/Qwen3.5-122B-A10B-int4-AutoRound"
 
 
 @router.post("/voice/conversation")
@@ -193,9 +194,9 @@ async def voice_conversation(
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
             llm_resp = await client.post(
-                f"{_LLM_PROXY_URL}/v1/chat/completions",
+                f"{_LLM_PROXY_URL}/v1/fast/chat/completions",
                 json={
-                    "model": "default",
+                    "model": _MODEL_NAME,
                     "messages": messages,
                     "max_tokens": 500,
                     "stream": False,
@@ -218,7 +219,7 @@ async def voice_conversation(
         await _log_conversation(conversation_id, "llm_no_response", start_time, transcription=transcription)
         raise HTTPException(502, "LLM returned no response")
 
-    llm_text = choices[0].get("message", {}).get("content", "").strip()
+    llm_text = (choices[0].get("message", {}).get("content") or "").strip()
     if not llm_text:
         await _log_conversation(conversation_id, "llm_empty", start_time, transcription=transcription)
         raise HTTPException(502, "LLM returned empty response")

@@ -38,6 +38,7 @@ services:
     estimated_vram_gb: 3
     priority: 3
     capabilities: [speech_to_text]
+    port: 8010
     note: "Runs on CPU with int8 quantization. Fast enough for real-time."
 
   - id: f5-tts
@@ -49,6 +50,7 @@ services:
     estimated_vram_gb: 6
     priority: 3
     capabilities: [text_to_speech, voice_cloning]
+    port: 8011
 
   - id: ace-step
     name: "ACE-Step 1.5 (Music Generation)"
@@ -59,6 +61,7 @@ services:
     estimated_vram_gb: 13
     priority: 5
     capabilities: [text_to_music, cover_generation, repaint, vocal2bgm, track_separation, lora_training]
+    port: 8012
     env:
       ACESTEP_PATH: "/home/swhite/apps/ACE-Step-1.5"
       ACESTEP_LM_BACKEND: "pt"
@@ -73,6 +76,7 @@ services:
     estimated_vram_gb: 75
     priority: 1
     capabilities: [chat, completion, tool_use, reasoning]
+    port: 8013
     env:
       VLLM_PORT: "8888"
       VLLM_GPU_MEMORY_UTILIZATION: "0.62"
