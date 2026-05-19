@@ -228,14 +228,19 @@ class Supervisor:
 
     @staticmethod
     async def _probe_port(port: int, path: str = "/health") -> bool:
-        """HTTP GET a port to check if a service is alive."""
+        """HTTP GET a port to check if a service is alive.
+
+        Any HTTP response (even 5xx) means the process is running and the
+        port is bound. Only connection failures indicate the service is dead.
+        This matters for reconcile: a service returning 503 is still loading
+        its model and should not be abandoned.
+        """
         import httpx
         for host in ("127.0.0.1", "localhost"):
             try:
                 async with httpx.AsyncClient(timeout=3) as client:
-                    resp = await client.get(f"http://{host}:{port}{path}")
-                    if resp.status_code < 500:
-                        return True
+                    await client.get(f"http://{host}:{port}{path}")
+                    return True
             except (httpx.ConnectError, httpx.TimeoutException):
                 pass
         return False
