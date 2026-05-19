@@ -41,6 +41,7 @@ _arbiter: Arbiter | None = None
 
 _running_generations: set[asyncio.Task] = set()
 _MAX_CONCURRENT_GENERATIONS = 2
+_generation_lock = asyncio.Lock()
 
 _MODEL_NAME = "Intel/Qwen3.5-122B-A10B-int4-AutoRound"
 
@@ -237,17 +238,18 @@ async def generate_music(data: MusicGenerateRequest):
     gen_dir = Path("generations")
     gen_dir.mkdir(exist_ok=True)
 
-    if len(_running_generations) >= _MAX_CONCURRENT_GENERATIONS:
-        raise HTTPException(429, "Generation already in progress, please wait")
+    async with _generation_lock:
+        if len(_running_generations) >= _MAX_CONCURRENT_GENERATIONS:
+            raise HTTPException(429, f"Max {_MAX_CONCURRENT_GENERATIONS} concurrent generations")
 
-    # Capture request ID for propagation into the background task
-    req_id = request_id.get()
+        # Capture request ID for propagation into the background task
+        req_id = request_id.get()
 
-    task = asyncio.create_task(
-        _run_generation(generation.id, config, gen_dir, endpoint, req_id)
-    )
-    _running_generations.add(task)
-    task.add_done_callback(_running_generations.discard)
+        task = asyncio.create_task(
+            _run_generation(generation.id, config, gen_dir, endpoint, req_id)
+        )
+        _running_generations.add(task)
+        task.add_done_callback(_running_generations.discard)
 
     result: dict = {"status": "started", "id": generation.id}
     if not was_running:
@@ -449,6 +451,7 @@ async def delete_history(gen_id: str):
 # --- Samples ---
 
 _SAMPLES_DIR = Path(__file__).resolve().parent.parent.parent.parent / "samples"
+_samples_lock = asyncio.Lock()
 
 
 def _samples_manifest_path() -> Path:
@@ -496,9 +499,10 @@ async def upload_sample(name: str = Form(...), audio: UploadFile = File(...)):
         "filename": filename,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    manifest = _load_samples_manifest()
-    manifest.append(sample)
-    _save_samples_manifest(manifest)
+    async with _samples_lock:
+        manifest = _load_samples_manifest()
+        manifest.append(sample)
+        _save_samples_manifest(manifest)
     return {"status": "ok", "sample": sample}
 
 
@@ -516,15 +520,16 @@ async def get_sample_audio(sample_id: str):
 
 @router.delete("/music/samples/{sample_id}")
 async def delete_sample(sample_id: str):
-    manifest = _load_samples_manifest()
-    sample = next((s for s in manifest if s["id"] == sample_id), None)
-    if not sample:
-        raise HTTPException(404, "Sample not found")
-    path = _SAMPLES_DIR / sample["filename"]
-    if path.exists():
-        path.unlink()
-    manifest = [s for s in manifest if s["id"] != sample_id]
-    _save_samples_manifest(manifest)
+    async with _samples_lock:
+        manifest = _load_samples_manifest()
+        sample = next((s for s in manifest if s["id"] == sample_id), None)
+        if not sample:
+            raise HTTPException(404, "Sample not found")
+        path = _SAMPLES_DIR / sample["filename"]
+        if path.exists():
+            path.unlink()
+        manifest = [s for s in manifest if s["id"] != sample_id]
+        _save_samples_manifest(manifest)
     return {"status": "ok"}
 
 

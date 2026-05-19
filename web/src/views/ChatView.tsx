@@ -59,6 +59,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const streamingMsgRef = useRef<{ conversationId: string; msgIndex: number } | null>(null);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [showHistory, setShowHistory] = useState(false);
@@ -92,6 +93,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
   }, []);
 
   async function loadConversation(id: string) {
+    streamingMsgRef.current = null;
     try {
       const conv = await api.getConversation(id);
       setConversationId(conv.id);
@@ -110,6 +112,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
   }
 
   function startNewChat() {
+    streamingMsgRef.current = null;
     setConversationId(null);
     setMessages([]);
     setInput('');
@@ -163,6 +166,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
 
     const assistantMsg: Message = { role: 'assistant', content: '', reasoning: '' };
     setMessages([...updatedMessages, assistantMsg]);
+    streamingMsgRef.current = { conversationId: currentConvId, msgIndex: updatedMessages.length };
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -222,18 +226,19 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
             if (delta.reasoning_content) finalReasoning += delta.reasoning_content;
 
             setMessages((prev) => {
+              const ref = streamingMsgRef.current;
+              if (!ref || ref.conversationId !== currentConvId) return prev;
               const updated = [...prev];
-              const last = updated[updated.length - 1];
-              if (last?.role !== 'assistant') return prev;
-
-              const clone = { ...last };
+              const idx = ref.msgIndex;
+              if (idx >= updated.length || updated[idx]?.role !== 'assistant') return prev;
+              const clone = { ...updated[idx] };
               if (delta.content) {
                 clone.content = (clone.content || '') + delta.content;
               }
               if (delta.reasoning_content) {
                 clone.reasoning = (clone.reasoning || '') + delta.reasoning_content;
               }
-              updated[updated.length - 1] = clone;
+              updated[idx] = clone;
               return updated;
             });
           } catch {
@@ -256,6 +261,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
     } finally {
       setStreaming(false);
       abortRef.current = null;
+      streamingMsgRef.current = null;
     }
 
     if (currentConvId && finalContent) {

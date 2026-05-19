@@ -24,6 +24,9 @@ logger = logging.getLogger("vllm_runner")
 
 _vllm_process: asyncio.subprocess.Process | None = None
 _proxy_process: asyncio.subprocess.Process | None = None
+_vllm_output_task: asyncio.Task | None = None
+_proxy_output_task: asyncio.Task | None = None
+_bg_init_task: asyncio.Task | None = None
 _vllm_port: int = 8888
 _vllm_host: str = "0.0.0.0"
 _proxy_port: int = 8000
@@ -166,7 +169,8 @@ async def _start_vllm(
                 text = line.decode(errors="replace").rstrip()
                 logger.info("[vllm] %s", text)
 
-    asyncio.create_task(_read_output())
+    global _vllm_output_task
+    _vllm_output_task = asyncio.create_task(_read_output())
 
     await asyncio.sleep(3)
     if _vllm_process.returncode is not None:
@@ -206,7 +210,8 @@ async def _start_proxy():
                 text = line.decode(errors="replace").rstrip()
                 logger.info("[proxy] %s", text)
 
-    asyncio.create_task(_read_proxy_output())
+    global _proxy_output_task
+    _proxy_output_task = asyncio.create_task(_read_proxy_output())
     await asyncio.sleep(2)
 
     if _proxy_process.returncode is not None:
@@ -273,8 +278,17 @@ async def _background_init() -> None:
 @asynccontextmanager
 async def lifespan(app):
     # Startup: launch init in the background so the server is immediately responsive.
-    asyncio.create_task(_background_init())
+    global _bg_init_task
+    _bg_init_task = asyncio.create_task(_background_init())
     yield
+    # Shutdown: cancel background tasks.
+    for task in (_bg_init_task, _vllm_output_task, _proxy_output_task):
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
     # Shutdown: tear down child processes.
     if _proxy_process and _proxy_process.returncode is None:
         logger.info("Stopping LLM proxy...")

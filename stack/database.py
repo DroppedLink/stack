@@ -29,8 +29,7 @@ class Database:
 
             # Run pending migrations
             from stack.core.migrations import MigrationRunner
-            runner = MigrationRunner(self.db_path)
-            runner._conn = self._conn  # share connection
+            runner = MigrationRunner(self.db_path, connection=self._conn)
             await runner.ensure_schema_table()
             current = await runner.current_version()
 

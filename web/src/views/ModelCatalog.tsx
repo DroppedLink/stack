@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useMemo } from 'react';
 import { ModelInfo, ModelType } from '../types';
 
 const statusDot: Record<string, string> = {
@@ -36,11 +36,11 @@ export function ModelCatalog({
   const [filter, setFilter] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
 
-  const filtered = models.filter((m) => {
+  const filtered = useMemo(() => models.filter((m) => {
     if (filter !== 'all' && m.type !== filter) return false;
     if (search && !m.name.toLowerCase().includes(search.toLowerCase()) && !m.id.toLowerCase().includes(search.toLowerCase())) return false;
     return true;
-  });
+  }), [models, filter, search]);
 
   const tabs: { key: FilterTab; label: string }[] = [
     { key: 'all', label: `All (${models.length})` },

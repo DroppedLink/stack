@@ -1,14 +1,14 @@
-import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry, Template, ConfigResponse, ConfigUpdateRequest, Conversation, ConversationMessage } from './types';
+import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry, Template, ConfigResponse, ConfigUpdateRequest, Conversation, ConversationMessage, VoiceConversationResponse } from './types';
 
 const BASE = '/api/v1';
 
-export async function request<T>(path: string, options?: RequestInit): Promise<T> {
+export async function request<T>(path: string, options?: RequestInit, timeout: number = 30_000): Promise<T> {
   const MAX_RETRIES = 2;
   let lastError: any;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30_000);
+    const timeoutId = setTimeout(() => controller.abort(), timeout);
     try {
       const resp = await fetch(`${BASE}${path}`, {
         ...options,
@@ -86,7 +86,7 @@ export const api = {
   updateVoicePreset: (id: string, data: FormData) => request<{ status: string; preset: VoicePreset }>(`/voice/presets/${id}`, { method: 'PATCH', body: data }),
   transcribe: (data: FormData) => request<{ text: string }>('/voice/transcribe', { method: 'POST', body: data }),
   synthesize: (data: FormData) => requestBlob('/voice/synthesize', { method: 'POST', body: data }),
-  voiceConversation: (data: FormData) => request<{ transcription: string; response: string; audio_base64: string; audio_format: string }>('/voice/conversation', { method: 'POST', body: data }),
+  voiceConversation: (data: FormData) => request<VoiceConversationResponse>('/voice/conversation', { method: 'POST', body: data }, 120_000),
 
   // Generation History
   listHistory: (starred?: boolean) => request<GenerationRecord[]>(`/voice/history${starred ? '?starred=true' : ''}`),

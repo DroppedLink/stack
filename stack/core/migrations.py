@@ -4,11 +4,13 @@ import aiosqlite
 
 
 class MigrationRunner:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, connection=None):
         self.db_path = db_path
-        self._conn: aiosqlite.Connection | None = None
+        self._conn: aiosqlite.Connection | None = connection
 
     async def connect(self):
+        if self._conn is not None:
+            return  # Already have a connection (e.g. shared from Database)
         self._conn = await aiosqlite.connect(self.db_path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL")

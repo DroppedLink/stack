@@ -64,6 +64,22 @@ def _save_manifest(manifest: dict):
     manifest_path.write_text(json.dumps(manifest, indent=2))
 
 
+def _load_preset_audio(preset_id: str) -> tuple[bytes, str, str] | None:
+    """Load preset audio bytes, filename, and ref_text.
+
+    Returns (audio_bytes, filename, ref_text) or None if preset not found
+    or audio file missing.
+    """
+    manifest = _load_manifest()
+    preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
+    if not preset:
+        return None
+    audio_path = _voices_dir() / preset["file"]
+    if not audio_path.exists():
+        return None
+    return (audio_path.read_bytes(), preset["file"], preset.get("ref_text", ""))
+
+
 def _ambient_dir() -> Path:
     return Path(__file__).resolve().parent.parent.parent.parent / "assets" / "ambient"
 
@@ -117,8 +133,16 @@ _DEFAULT_SYSTEM_PROMPT = (
     "since they will be spoken aloud."
 )
 
-_LLM_PROXY_URL = "http://127.0.0.1:8000"
-_MODEL_NAME = "Intel/Qwen3.5-122B-A10B-int4-AutoRound"
+
+def _get_llm_endpoint() -> tuple[str, str]:
+    """Look up LLM endpoint and model name dynamically.
+
+    Returns (base_url, model_name). Always routes through the internal
+    LLM proxy on port 8000, which provides thinking/fast mode routing
+    and forwards to vLLM on port 8888. The proxy is started automatically
+    by the vLLM runner for the qwen-122b service.
+    """
+    return "http://127.0.0.1:8000", "default"
 
 
 @router.post("/voice/conversation")
@@ -136,7 +160,7 @@ async def voice_conversation(
     base64.
     """
     conversation_id = uuid.uuid4().hex[:12]
-    start_time = asyncio.get_event_loop().time()
+    start_time = asyncio.get_running_loop().time()
 
     # ── Step 1: STT ───────────────────────────────────────────────
     stt_ok, _, stt_err = await ensure_service_running(
@@ -191,12 +215,16 @@ async def voice_conversation(
 
     messages.append({"role": "user", "content": transcription})
 
+    llm_base_url, llm_model = _get_llm_endpoint()
+    llm_error = ""
+    llm_text = ""
+
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
             llm_resp = await client.post(
-                f"{_LLM_PROXY_URL}/v1/fast/chat/completions",
+                f"{llm_base_url}/v1/fast/chat/completions",
                 json={
-                    "model": _MODEL_NAME,
+                    "model": llm_model,
                     "messages": messages,
                     "max_tokens": 500,
                     "stream": False,
@@ -205,24 +233,42 @@ async def voice_conversation(
             llm_resp.raise_for_status()
             llm_result = llm_resp.json()
     except httpx.TimeoutException:
-        await _log_conversation(conversation_id, "llm_timeout", start_time, transcription=transcription)
-        raise HTTPException(504, "LLM response timed out")
+        llm_error = "LLM response timed out"
+        await _log_conversation(conversation_id, "llm_timeout", start_time, transcription=transcription, error=llm_error)
     except httpx.HTTPStatusError as exc:
+        llm_error = f"LLM service error: {exc.response.text[:200]}"
         await _log_conversation(conversation_id, "llm_error", start_time, transcription=transcription, error=str(exc))
-        raise HTTPException(502, f"LLM service error: {exc.response.text[:200]}")
     except httpx.ConnectError:
-        await _log_conversation(conversation_id, "llm_unavailable", start_time, transcription=transcription)
-        raise HTTPException(502, "LLM proxy connection refused")
+        llm_error = "LLM proxy connection refused"
+        await _log_conversation(conversation_id, "llm_unavailable", start_time, transcription=transcription, error=llm_error)
+    except Exception as exc:
+        llm_error = f"LLM failed: {exc}"
+        await _log_conversation(conversation_id, "llm_error", start_time, transcription=transcription, error=str(exc))
 
-    choices = llm_result.get("choices", [])
-    if not choices:
-        await _log_conversation(conversation_id, "llm_no_response", start_time, transcription=transcription)
-        raise HTTPException(502, "LLM returned no response")
+    if not llm_error:
+        choices = llm_result.get("choices", [])
+        if not choices:
+            llm_error = "LLM returned no response"
+            await _log_conversation(conversation_id, "llm_no_response", start_time, transcription=transcription, error=llm_error)
+        else:
+            llm_text = (choices[0].get("message", {}).get("content") or "").strip()
+            if not llm_text:
+                llm_error = "LLM returned empty response"
+                await _log_conversation(conversation_id, "llm_empty", start_time, transcription=transcription, error=llm_error)
 
-    llm_text = (choices[0].get("message", {}).get("content") or "").strip()
-    if not llm_text:
-        await _log_conversation(conversation_id, "llm_empty", start_time, transcription=transcription)
-        raise HTTPException(502, "LLM returned empty response")
+    # Return partial result if LLM failed but STT succeeded
+    if llm_error:
+        elapsed = round((asyncio.get_running_loop().time() - start_time) * 1000, 1)
+        _logger.warning("Conversation %s: LLM failed — '%s'", conversation_id, llm_error)
+        return {
+            "conversation_id": conversation_id,
+            "transcription": transcription,
+            "error": llm_error,
+            "response": "",
+            "audio_base64": "",
+            "audio_format": "",
+            "elapsed_ms": elapsed,
+        }
 
     _logger.info("Conversation %s: LLM responded '%s'", conversation_id, llm_text[:80])
 
@@ -291,7 +337,7 @@ async def voice_conversation(
 
     audio_b64 = base64.b64encode(audio_out).decode("ascii")
 
-    elapsed = round((asyncio.get_event_loop().time() - start_time) * 1000, 1)
+    elapsed = round((asyncio.get_running_loop().time() - start_time) * 1000, 1)
 
     await _log_conversation(
         conversation_id, "success", start_time,
@@ -323,7 +369,7 @@ async def _log_conversation(
 ):
     """Log a voice conversation attempt to the activity feed."""
     try:
-        elapsed = round((asyncio.get_event_loop().time() - start_time) * 1000, 1) if total_ms == 0.0 else total_ms
+        elapsed = round((asyncio.get_running_loop().time() - start_time) * 1000, 1) if total_ms == 0.0 else total_ms
         description = f"[{conv_id}] "
         if status == "success":
             description += f"'{transcription[:50]}' -> '{llm_text[:50]}' ({audio_size} bytes, {elapsed}ms)"
@@ -381,27 +427,27 @@ async def synthesize_speech(
 
     text = await _db.apply_pronunciations(text)
 
-    if preset_id and not ref_audio:
-        manifest = _load_manifest()
-        preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
-        if preset:
-            if not ref_text:
-                ref_text = preset.get("ref_text", "")
-            audio_path = _voices_dir() / preset["file"]
-            if audio_path.exists():
-                ref_audio_file = open(audio_path, "rb")
-                ref_audio = UploadFile(file=ref_audio_file, filename=preset["file"])
-
     ref_audio_bytes_data = None
+    ref_audio_filename = None
+    if preset_id and not ref_audio:
+        preset_data = _load_preset_audio(preset_id)
+        if preset_data:
+            _preset_bytes, _preset_filename, _preset_ref_text = preset_data
+            if not ref_text:
+                ref_text = _preset_ref_text
+            ref_audio_bytes_data = _preset_bytes
+            ref_audio_filename = _preset_filename
+
     if ref_audio:
         ref_audio_bytes_data = await ref_audio.read()
+        ref_audio_filename = ref_audio.filename
         if len(ref_audio_bytes_data) > MAX_AUDIO_SIZE:
             raise HTTPException(413, f"Reference audio exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
 
     async with httpx.AsyncClient(timeout=120) as client:
         files = {}
         if ref_audio_bytes_data:
-            files["ref_audio"] = (ref_audio.filename, ref_audio_bytes_data, ref_audio.content_type)
+            files["ref_audio"] = (ref_audio_filename, ref_audio_bytes_data, ref_audio.content_type if ref_audio else "audio/wav")
         data = {
             "text": text, "ref_text": ref_text, "speed": str(speed),
             "cfg_strength": str(cfg_strength), "nfe_step": str(nfe_step),
@@ -811,14 +857,10 @@ async def synthesize_markup(req: MarkupSynthesizeRequest):
     ref_audio_filename = "ref.wav"
 
     if req.preset_id:
-        manifest = _load_manifest()
-        preset = next((p for p in manifest.get("presets", []) if p["id"] == req.preset_id), None)
-        if preset:
-            ref_text = ref_text or preset.get("ref_text", "")
-            audio_path = _voices_dir() / preset["file"]
-            if audio_path.exists():
-                ref_audio_bytes = audio_path.read_bytes()
-                ref_audio_filename = preset["file"]
+        preset_data = _load_preset_audio(req.preset_id)
+        if preset_data:
+            ref_audio_bytes, ref_audio_filename, _preset_ref_text = preset_data
+            ref_text = ref_text or _preset_ref_text
 
     audio_segments = []
 
@@ -900,21 +942,14 @@ async def synthesize_dialogue(req: DialogueRequest):
     if not lines:
         raise HTTPException(400, "No dialogue lines found. Use format: [Speaker]: text")
 
-    manifest = _load_manifest()
     preset_cache: dict[str, tuple[bytes, str, str]] = {}
 
     for preset_id in set(req.speaker_presets.values()):
         if preset_id in preset_cache:
             continue
-        preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
-        if preset:
-            audio_path = _voices_dir() / preset["file"]
-            if audio_path.exists():
-                preset_cache[preset_id] = (
-                    audio_path.read_bytes(),
-                    preset["file"],
-                    preset.get("ref_text", ""),
-                )
+        preset_data = _load_preset_audio(preset_id)
+        if preset_data:
+            preset_cache[preset_id] = preset_data
 
     audio_segments = []
 
@@ -981,18 +1016,17 @@ async def compare_generate(preset_id: str, text: str = Form(...), speed: float =
     if not endpoint:
         raise HTTPException(503, "F5-TTS service failed to start")
 
-    manifest = _load_manifest()
-    preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
-    if not preset:
+    preset_data = _load_preset_audio(preset_id)
+    if not preset_data:
         raise HTTPException(404, f"Preset '{preset_id}' not found")
 
-    audio_path = _voices_dir() / preset["file"]
+    preset_bytes, preset_filename, preset_ref_text = preset_data
     async with httpx.AsyncClient(timeout=120) as client:
         resp = await client.post(
             f"{endpoint}/v1/audio/speech/upload",
-            data={"text": text, "ref_text": preset.get("ref_text", ""),
+            data={"text": text, "ref_text": preset_ref_text,
                   "speed": str(speed), "cfg_strength": str(cfg_strength), "nfe_step": str(nfe_step)},
-            files={"ref_audio": (preset["file"], audio_path.read_bytes(), "audio/wav")},
+            files={"ref_audio": (preset_filename, preset_bytes, "audio/wav")},
         )
     return Response(content=resp.content, media_type=resp.headers.get("content-type", "audio/wav"))
 
@@ -1111,14 +1145,10 @@ async def synthesize_stream(
     ref_audio_bytes = None
     ref_audio_filename = "ref.wav"
     if preset_id:
-        manifest = _load_manifest()
-        preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
-        if preset:
-            ref_text = ref_text or preset.get("ref_text", "")
-            audio_path = _voices_dir() / preset["file"]
-            if audio_path.exists():
-                ref_audio_bytes = audio_path.read_bytes()
-                ref_audio_filename = preset["file"]
+        preset_data = _load_preset_audio(preset_id)
+        if preset_data:
+            ref_audio_bytes, ref_audio_filename, _preset_ref_text = preset_data
+            ref_text = ref_text or _preset_ref_text
 
     async def generate_and_stream():
         async with httpx.AsyncClient(timeout=120) as client:
@@ -1190,14 +1220,10 @@ async def ws_tts_stream(ws: WebSocket):
             ref_audio_filename = "ref.wav"
 
             if preset_id:
-                manifest = _load_manifest()
-                preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
-                if preset:
-                    ref_text = ref_text or preset.get("ref_text", "")
-                    audio_path = _voices_dir() / preset["file"]
-                    if audio_path.exists():
-                        ref_audio_bytes = audio_path.read_bytes()
-                        ref_audio_filename = preset["file"]
+                preset_data = _load_preset_audio(preset_id)
+                if preset_data:
+                    ref_audio_bytes, ref_audio_filename, _preset_ref_text = preset_data
+                    ref_text = ref_text or _preset_ref_text
 
             data = {
                 "text": text, "ref_text": ref_text,
@@ -1228,8 +1254,14 @@ async def ws_tts_stream(ws: WebSocket):
                         duration = resp.headers.get("X-Duration", "0")
                         await ws.send_json({"type": "done", "duration": float(duration), "bytes": total})
             except Exception as e:
+                _logger.warning("WebSocket TTS stream error: %s", e)
                 await ws.send_json({"type": "error", "message": str(e)})
     except WebSocketDisconnect:
-        pass
+        _logger.debug("WebSocket TTS client disconnected")
     except Exception:
-        pass
+        _logger.warning("WebSocket TTS unexpected error", exc_info=True)
+    finally:
+        try:
+            await ws.close()
+        except Exception:
+            pass

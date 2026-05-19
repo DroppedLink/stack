@@ -50,6 +50,13 @@ async def _lifespan(app):
 
     yield
 
+    if _output_task is not None and not _output_task.done():
+        _output_task.cancel()
+        try:
+            await _output_task
+        except asyncio.CancelledError:
+            pass
+
     if _gradio_process and _gradio_process.returncode is None:
         logger.info("Stopping ACE-Step Gradio process...")
         _gradio_process.terminate()
@@ -62,6 +69,8 @@ async def _lifespan(app):
 app = FastAPI(title="ACE-Step Runner", lifespan=_lifespan)
 
 _gradio_process: asyncio.subprocess.Process | None = None
+_output_task: asyncio.Task | None = None
+_init_lock = asyncio.Lock()
 _gradio_port: int = 7860
 _gradio_host: str = "0.0.0.0"
 _model_ready: bool = False
@@ -132,7 +141,8 @@ async def _start_gradio(acestep_dir: Path, port: int, host: str):
                 if "Running on local URL" in text:
                     logger.info("ACE-Step Gradio is ready")
 
-    asyncio.create_task(_read_output())
+    global _output_task
+    _output_task = asyncio.create_task(_read_output())
 
     await asyncio.sleep(3)
     if _gradio_process.returncode is not None:
@@ -178,75 +188,92 @@ async def _init_model():
     """
     global _model_ready, _init_error, _init_permanently_failed
 
-    if not await _wait_for_gradio():
-        _init_error = "Gradio server did not become ready in time"
-        logger.error(_init_error)
-        return
+    async with _init_lock:
+        if not await _wait_for_gradio():
+            _init_error = "Gradio server did not become ready in time"
+            logger.error(_init_error)
+            return
 
-    acestep_dir = _find_acestep()
-    if not acestep_dir:
-        _init_error = "ACE-Step installation not found"
-        logger.error(_init_error)
-        return
+        acestep_dir = _find_acestep()
+        if not acestep_dir:
+            _init_error = "ACE-Step installation not found"
+            logger.error(_init_error)
+            return
 
-    disable_compile = _should_disable_compile()
-    compile_flag = False if disable_compile else True
-    lm_backend = os.environ.get("ACESTEP_LM_BACKEND", "pt")
+        disable_compile = _should_disable_compile()
+        compile_flag = False if disable_compile else True
+        lm_backend = os.environ.get("ACESTEP_LM_BACKEND", "pt")
 
-    logger.info(
-        "Model init config: compile=%s, lm_backend=%s (auto-detected ARM=%s)",
-        compile_flag, lm_backend, disable_compile,
-    )
+        logger.info(
+            "Model init config: compile=%s, lm_backend=%s (auto-detected ARM=%s)",
+            compile_flag, lm_backend, disable_compile,
+        )
 
-    # lambda_4 expects 15 parameters matching the Service Configuration UI:
-    #   [0] checkpoint_dir, [1] main_model, [2] device, [3] init_lm,
-    #   [4] lm_model, [5] lm_backend, [6] flash_attn, [7] offload_cpu,
-    #   [8] offload_dit_cpu, [9] compile_model, [10] int8_quant,
-    #   [11] mlx_dit, [12] gen_mode, [13] batch_size, [14] vae
-    init_params = [
-        str(acestep_dir / "checkpoints"),
-        "acestep-v15-turbo",
-        "auto",
-        True,
-        "acestep-5Hz-lm-0.6B",
-        lm_backend,
-        False,
-        False,
-        False,
-        compile_flag,
-        False,
-        False,
-        "Custom",
-        2,
-        "official",
-    ]
+        # lambda_4 expects 15 parameters matching the Service Configuration UI:
+        #   [0] checkpoint_dir, [1] main_model, [2] device, [3] init_lm,
+        #   [4] lm_model, [5] lm_backend, [6] flash_attn, [7] offload_cpu,
+        #   [8] offload_dit_cpu, [9] compile_model, [10] int8_quant,
+        #   [11] mlx_dit, [12] gen_mode, [13] batch_size, [14] vae
+        init_params = [
+            str(acestep_dir / "checkpoints"),
+            "acestep-v15-turbo",
+            "auto",
+            True,
+            "acestep-5Hz-lm-0.6B",
+            lm_backend,
+            False,
+            False,
+            False,
+            compile_flag,
+            False,
+            False,
+            "Custom",
+            2,
+            "official",
+        ]
 
-    max_retries = 3
-    for attempt in range(1, max_retries + 1):
-        try:
-            logger.info("Model init attempt %d/%d", attempt, max_retries)
-            success = await _call_lambda_4(init_params)
-            if success:
-                _model_ready = True
-                _init_error = None
-                _init_permanently_failed = False
-                logger.info("ACE-Step model initialized successfully")
-                return
-            else:
-                _init_error = f"Model init attempt {attempt} returned error"
+        max_retries = 3
+        for attempt in range(1, max_retries + 1):
+            try:
+                logger.info("Model init attempt %d/%d", attempt, max_retries)
+                success = await _call_lambda_4(init_params)
+                if success:
+                    _model_ready = True
+                    _init_error = None
+                    _init_permanently_failed = False
+                    logger.info("ACE-Step model initialized successfully")
+                    return
+                else:
+                    _init_error = f"Model init attempt {attempt} returned error"
+                    logger.warning(_init_error)
+            except Exception as e:
+                _init_error = f"Model init attempt {attempt} failed: {e}"
                 logger.warning(_init_error)
-        except Exception as e:
-            _init_error = f"Model init attempt {attempt} failed: {e}"
-            logger.warning(_init_error)
 
-        if attempt < max_retries:
-            wait = 5 * attempt
-            logger.info("Retrying in %ds...", wait)
-            await asyncio.sleep(wait)
+            if attempt < max_retries:
+                wait = 5 * attempt
+                logger.info("Retrying in %ds...", wait)
+                await asyncio.sleep(wait)
 
-    _init_error = f"Model init failed after {max_retries} attempts"
-    _init_permanently_failed = True
-    logger.error("Model initialization failed permanently after %d attempts. Manual restart required.", max_retries)
+        _init_error = f"Model init failed after {max_retries} attempts"
+        _init_permanently_failed = True
+        logger.error("Model initialization failed permanently after %d attempts. Manual restart required.", max_retries)
+
+        # Clean up zombie Gradio process
+        if _gradio_process and _gradio_process.returncode is None:
+            _gradio_process.terminate()
+            try:
+                await asyncio.wait_for(_gradio_process.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                _gradio_process.kill()
+
+    # Clean up zombie Gradio process
+    if _gradio_process and _gradio_process.returncode is None:
+        _gradio_process.terminate()
+        try:
+            await asyncio.wait_for(_gradio_process.wait(), timeout=10)
+        except asyncio.TimeoutError:
+            _gradio_process.kill()
 
 
 async def _call_lambda_4(params: list) -> bool:

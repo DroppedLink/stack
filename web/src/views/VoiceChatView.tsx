@@ -44,6 +44,13 @@ export function VoiceChatView({ models, onStart }: Props) {
 
   useEffect(() => { scrollToBottom(); }, [messages, scrollToBottom]);
 
+  // Cleanup audio blob URLs on unmount
+  useEffect(() => {
+    return () => {
+      messages.forEach((m) => { if (m.audioUrl) URL.revokeObjectURL(m.audioUrl); });
+    };
+  }, []);
+
   useEffect(() => {
     api.listConversations('voicechat').then((convos) => {
       setConversations(convos);
@@ -135,11 +142,16 @@ export function VoiceChatView({ models, onStart }: Props) {
 
     try {
       const result = await api.voiceConversation(formData);
-      const audioBytes = atob(result.audio_base64);
-      const audioArray = new Uint8Array(audioBytes.length);
-      for (let i = 0; i < audioBytes.length; i++) audioArray[i] = audioBytes.charCodeAt(i);
-      const respBlob = new Blob([audioArray], { type: `audio/${result.audio_format || 'wav'}` });
-      const audioUrl = URL.createObjectURL(respBlob);
+
+      // Build audio URL only if audio_base64 is present
+      let audioUrl: string | undefined;
+      if (result.audio_base64) {
+        const audioBytes = atob(result.audio_base64);
+        const audioArray = new Uint8Array(audioBytes.length);
+        for (let i = 0; i < audioBytes.length; i++) audioArray[i] = audioBytes.charCodeAt(i);
+        const respBlob = new Blob([audioArray], { type: `audio/${result.audio_format || 'wav'}` });
+        audioUrl = URL.createObjectURL(respBlob);
+      }
 
       let currentConvId = conversationId;
       if (!currentConvId) {
@@ -160,19 +172,39 @@ export function VoiceChatView({ models, onStart }: Props) {
       if (currentConvId) {
         try {
           await api.saveMessage(currentConvId, 'user', result.transcription);
-          await api.saveMessage(currentConvId, 'assistant', result.response, undefined, audioUrl);
+          if (result.response) {
+            await api.saveMessage(currentConvId, 'assistant', result.response, undefined, audioUrl);
+          }
           setConversations((prev) =>
             prev.map((c) => c.id === currentConvId ? { ...c, updated_at: new Date().toISOString() } : c)
           );
         } catch { /* non-fatal */ }
       }
 
+      // Add user message (transcription)
       setMessages((prev) => [
         ...prev,
         { role: 'user', text: result.transcription },
-        { role: 'assistant', text: result.response, audioUrl },
       ]);
-      playAudio(audioUrl, messages.length + 1);
+
+      // Add assistant message if response exists
+      if (result.response) {
+        const responseText = result.response;
+        setMessages((prev) => [
+          ...prev,
+          { role: 'assistant', text: responseText, audioUrl },
+        ]);
+        if (audioUrl) {
+          playAudio(audioUrl, messages.length + 1);
+        }
+      }
+
+      // Show error for partial failures (transcription ok but LLM/TTS failed)
+      if (!result.response && result.transcription) {
+        const partialMsg = result.error || 'LLM or TTS generation failed';
+        setError(partialMsg);
+        addToast(partialMsg, 'error');
+      }
     } catch (e: any) {
       const msg = e?.detail?.message || e?.message || 'Voice conversation failed';
       setError(msg);
@@ -184,14 +216,24 @@ export function VoiceChatView({ models, onStart }: Props) {
 
   async function handlePointerDown() {
     if (processing || recording) return;
-    await startRecording();
+    try {
+      await startRecording();
+    } catch {
+      setRecording(false);
+    }
   }
 
   async function handlePointerUp() {
     if (!recording) return;
-    const blob = await stopRecording();
-    if (blob.size < 100) return;
-    await handleConversation(blob);
+    try {
+      const blob = await stopRecording();
+      if (blob.size < 100) return;
+      await handleConversation(blob);
+    } catch {
+      // error handled — recording state reset in finally
+    } finally {
+      setRecording(false);
+    }
   }
 
   function clearConversation() {
@@ -333,7 +375,7 @@ export function VoiceChatView({ models, onStart }: Props) {
           <button
             onPointerDown={handlePointerDown}
             onPointerUp={handlePointerUp}
-            onPointerLeave={() => { if (recording) stopRecording(); }}
+            onPointerLeave={() => { if (recording) { stopRecording().catch(() => {}); setRecording(false); } }}
             disabled={processing}
             className={`flex items-center justify-center rounded-full transition-all select-none touch-none ${
               recording

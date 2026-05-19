@@ -1,7 +1,7 @@
 import json
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -137,8 +137,17 @@ async def external_synthesize(req: SynthesizeRequest):
 
 
 @router.post("/transcribe")
-async def external_transcribe(audio: bytes, language: str | None = None):
-    if len(audio) > MAX_AUDIO_SIZE:
+async def external_transcribe(
+    audio: UploadFile = File(...),
+    language: str | None = Form(default=None),
+):
+    # Check size from Content-Length header before reading body
+    if audio.size is not None and audio.size > MAX_AUDIO_SIZE:
+        raise HTTPException(413, f"Audio exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
+
+    audio_bytes = await audio.read()
+
+    if len(audio_bytes) > MAX_AUDIO_SIZE:
         raise HTTPException(413, f"Audio exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
 
     # Auto-start Whisper STT if needed
@@ -153,10 +162,11 @@ async def external_transcribe(audio: bytes, language: str | None = None):
     if not endpoint:
         raise HTTPException(409, "Whisper STT service is not running")
 
+    filename = audio.filename or "audio.wav"
     async with httpx.AsyncClient(timeout=120) as client:
         resp = await client.post(
             f"{endpoint}/v1/audio/transcriptions",
-            files={"file": ("audio.wav", audio, "audio/wav")},
+            files={"file": (filename, audio_bytes, audio.content_type or "audio/wav")},
             data={"language": language} if language else {},
         )
         return resp.json()

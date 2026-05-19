@@ -38,7 +38,10 @@ export function useWebSocket(url: string) {
       reconnectTimer.current = setTimeout(connect, delay);
     };
 
-    ws.onerror = () => ws.close();
+    ws.onerror = (event) => {
+      console.error('[WebSocket] error:', event);
+      ws.close();
+    };
 
     ws.onmessage = (e) => {
       try {

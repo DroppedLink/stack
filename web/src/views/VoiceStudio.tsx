@@ -187,6 +187,13 @@ function PresetsTab({ presets, onPresetsChange, ttsRunning }: { presets: VoicePr
 
   const allEmotions = [...new Set(presets.flatMap(p => p.emotions || []))].sort();
 
+  const audioUrlsRef = useRef<string[]>([]);
+  const createTrackedUrl = (blob: Blob): string => {
+    const url = URL.createObjectURL(blob);
+    audioUrlsRef.current.push(url);
+    return url;
+  };
+
   const filtered = presets.filter(p => {
     if (filterText && !p.name.toLowerCase().includes(filterText.toLowerCase()) && !p.description.toLowerCase().includes(filterText.toLowerCase())) return false;
     if (activeEmotion && !(p.emotions || []).some(e => e.toLowerCase() === activeEmotion.toLowerCase())) return false;
@@ -249,7 +256,7 @@ function PresetsTab({ presets, onPresetsChange, ttsRunning }: { presets: VoicePr
         setRefAudioFile(file);
         setRefAudioName('Recorded');
         if (refAudioUrl) URL.revokeObjectURL(refAudioUrl);
-        setRefAudioUrl(URL.createObjectURL(blob));
+        setRefAudioUrl(createTrackedUrl(blob));
         stream.getTracks().forEach((t) => t.stop());
       };
       recorder.start();
@@ -260,7 +267,11 @@ function PresetsTab({ presets, onPresetsChange, ttsRunning }: { presets: VoicePr
 
   const stopRefRecording = () => { mediaRecorderRef.current?.stop(); setRecordingRef(false); };
 
-  useEffect(() => { return () => { if (refAudioUrl) URL.revokeObjectURL(refAudioUrl); }; }, []);
+  useEffect(() => {
+    return () => {
+      audioUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+    };
+  }, []);
 
   return (
     <div className="space-y-4">
@@ -399,6 +410,13 @@ function SynthesizeTab({ running, presets, onPresetsChange }: { running: boolean
   const chunksRef = useRef<Blob[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const audioUrlsRef = useRef<string[]>([]);
+  const createTrackedUrl = (blob: Blob): string => {
+    const url = URL.createObjectURL(blob);
+    audioUrlsRef.current.push(url);
+    return url;
+  };
+
   useEffect(() => {
     fetch('/api/v1/voice/ambient').then(r => r.json()).then(setAmbientTracks).catch(() => {});
   }, []);
@@ -418,7 +436,7 @@ function SynthesizeTab({ running, presets, onPresetsChange }: { running: boolean
       if (!resp.ok) throw new Error('Mix failed');
       const blob = await resp.blob();
       if (mixedUrl) URL.revokeObjectURL(mixedUrl);
-      setMixedUrl(URL.createObjectURL(blob));
+      setMixedUrl(createTrackedUrl(blob));
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -466,7 +484,7 @@ function SynthesizeTab({ running, presets, onPresetsChange }: { running: boolean
             if (msg.type === 'done') {
               setStreamProgress('');
               const blob = new Blob(chunks, { type: 'audio/wav' });
-              setAudioUrl(URL.createObjectURL(blob));
+              setAudioUrl(createTrackedUrl(blob));
               setStreaming(false);
               ws.close();
             } else if (msg.type === 'error') {
@@ -511,7 +529,7 @@ function SynthesizeTab({ running, presets, onPresetsChange }: { running: boolean
         const file = new File([blob], preset.file, { type: 'audio/wav' });
         setRefAudioFile(file);
         if (refAudioUrl) URL.revokeObjectURL(refAudioUrl);
-        setRefAudioUrl(URL.createObjectURL(blob));
+        setRefAudioUrl(createTrackedUrl(blob));
       }
     } catch { /* ignore */ }
   };
@@ -553,7 +571,7 @@ function SynthesizeTab({ running, presets, onPresetsChange }: { running: boolean
         setRefAudioName('Recorded');
         setSelectedPreset(null);
         if (refAudioUrl) URL.revokeObjectURL(refAudioUrl);
-        setRefAudioUrl(URL.createObjectURL(blob));
+        setRefAudioUrl(createTrackedUrl(blob));
         stream.getTracks().forEach((t) => t.stop());
       };
       recorder.start();
@@ -585,11 +603,15 @@ function SynthesizeTab({ running, presets, onPresetsChange }: { running: boolean
       const resp = await fetch('/api/v1/voice/synthesize', { method: 'POST', body: data });
       if (!resp.ok) { const err = await resp.json().catch(() => ({ detail: 'Synthesis failed' })); throw new Error(err.detail || 'Synthesis failed'); }
       const blob = await resp.blob();
-      setAudioUrl(URL.createObjectURL(blob));
+      setAudioUrl(createTrackedUrl(blob));
     } catch (e: any) { setError(e.message || 'Synthesis failed'); } finally { setSynthesizing(false); }
   };
 
-  useEffect(() => { return () => { if (audioUrl) URL.revokeObjectURL(audioUrl); if (refAudioUrl) URL.revokeObjectURL(refAudioUrl); }; }, []);
+  useEffect(() => {
+    return () => {
+      audioUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+    };
+  }, []);
 
   if (!running) return (
     <div className="flex items-center justify-center py-20 text-gray-500 text-sm">
@@ -800,6 +822,13 @@ function STTTab({ running }: { running: boolean }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
 
+  const audioUrlsRef = useRef<string[]>([]);
+  const createTrackedUrl = (blob: Blob): string => {
+    const url = URL.createObjectURL(blob);
+    audioUrlsRef.current.push(url);
+    return url;
+  };
+
   const startRecording = useCallback(async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -809,7 +838,7 @@ function STTTab({ running }: { running: boolean }) {
       recorder.onstop = () => {
         const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
         if (audioUrl) URL.revokeObjectURL(audioUrl);
-        setAudioUrl(URL.createObjectURL(blob));
+        setAudioUrl(createTrackedUrl(blob));
         setHasRecording(true);
         stream.getTracks().forEach((t) => t.stop());
       };
@@ -829,7 +858,7 @@ function STTTab({ running }: { running: boolean }) {
     const file = e.target.files?.[0];
     if (!file) return;
     if (audioUrl) URL.revokeObjectURL(audioUrl);
-    setAudioUrl(URL.createObjectURL(file));
+    setAudioUrl(createTrackedUrl(file));
     setHasRecording(true);
     setResult(null);
     setError('');
@@ -851,7 +880,11 @@ function STTTab({ running }: { running: boolean }) {
     } catch (e: any) { setError(e.message || 'Transcription failed'); } finally { setTranscribing(false); }
   };
 
-  useEffect(() => { return () => { if (audioUrl) URL.revokeObjectURL(audioUrl); }; }, []);
+  useEffect(() => {
+    return () => {
+      audioUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+    };
+  }, []);
 
   if (!running) return <div className="flex items-center justify-center py-12 text-gray-500 text-sm">Start Whisper STT from the Models tab to enable transcription.</div>;
 

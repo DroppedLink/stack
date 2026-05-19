@@ -39,6 +39,9 @@ async def lifespan(app):
 app = FastAPI(title="Stack Whisper Server", lifespan=lifespan)
 
 
+ALLOWED_EXTENSIONS = {'.wav', '.mp3', '.ogg', '.flac', '.webm', '.m4a', '.aac'}
+
+
 @app.post("/v1/audio/transcriptions")
 async def transcribe(
     file: UploadFile = File(...),
@@ -48,7 +51,12 @@ async def transcribe(
     if _model is None:
         return JSONResponse({"error": "Model not loaded"}, status_code=503)
 
-    suffix = Path(file.filename or "audio.wav").suffix
+    suffix = Path(file.filename or "audio.wav").suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        return JSONResponse(
+            {"error": f"Unsupported audio format: {suffix!r}. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"},
+            status_code=400,
+        )
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         content = await file.read()
         tmp.write(content)

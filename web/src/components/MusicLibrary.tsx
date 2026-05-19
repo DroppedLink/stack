@@ -40,21 +40,19 @@ export function MusicLibrary() {
   }
 
   async function downloadAudio(gen: MusicGeneration) {
-    let url: string | null = null;
     try {
       const { blob } = await api.getMusicGenerationAudio(gen.id);
-      url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `${gen.config.title || gen.id}.mp3`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
       console.error('Download failed:', e);
       addToast('Download failed. Please try again.', 'error');
-    } finally {
-      if (url) URL.revokeObjectURL(url);
     }
   }
 

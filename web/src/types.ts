@@ -100,9 +100,10 @@ export interface GenerationRecord {
 
 export interface VoiceConversationResponse {
   transcription: string;
-  response: string;
-  audio_base64: string;
-  audio_format: string;
+  response?: string;
+  audio_base64?: string;
+  audio_format?: string;
+  error?: string;
 }
 
 export interface PronunciationEntry {

@@ -9,6 +9,7 @@ import base64
 import importlib.util
 import io
 import logging
+import os
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -125,9 +126,14 @@ async def synthesize_simple(request: SynthesizeRequest):
         if request.ref_audio:
             audio_bytes = base64.b64decode(request.ref_audio)
             tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-            tmp.write(audio_bytes)
-            tmp.close()
-            ref_audio_path = tmp.name
+            try:
+                tmp.write(audio_bytes)
+                tmp.close()
+                ref_audio_path = tmp.name
+            except Exception:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
+                raise
 
         ref = ref_audio_path or _default_ref
         if not ref:
@@ -192,9 +198,14 @@ async def synthesize_upload(
         if ref_audio:
             suffix = Path(ref_audio.filename or ".wav").suffix
             tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-            tmp.write(await ref_audio.read())
-            tmp.close()
-            ref_audio_path = tmp.name
+            try:
+                tmp.write(await ref_audio.read())
+                tmp.close()
+                ref_audio_path = tmp.name
+            except Exception:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
+                raise
 
         ref = ref_audio_path or _default_ref
         if not ref:
@@ -261,9 +272,14 @@ async def synthesize_stream(
         if ref_audio:
             suffix = Path(ref_audio.filename or ".wav").suffix
             tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-            tmp.write(await ref_audio.read())
-            tmp.close()
-            ref_audio_path = tmp.name
+            try:
+                tmp.write(await ref_audio.read())
+                tmp.close()
+                ref_audio_path = tmp.name
+            except Exception:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
+                raise
 
         ref = ref_audio_path or _default_ref
         if not ref:
