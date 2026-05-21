@@ -118,6 +118,7 @@ async def voice_conversation(
     voice: UploadFile | None = File(default=None),
     system_prompt: str = Form(default=_DEFAULT_SYSTEM_PROMPT),
     history: str = Form(default=""),
+    language: str = Form(default="en"),
 ):
     """Voice-to-voice pipeline: audio in -> STT -> LLM -> TTS -> audio out.
 
@@ -148,6 +149,7 @@ async def voice_conversation(
             stt_resp = await client.post(
                 f"{stt_endpoint}/v1/audio/transcriptions",
                 files={"file": (audio.filename or "audio.webm", audio_bytes, audio.content_type or "audio/webm")},
+                data={"language": language},
             )
             stt_resp.raise_for_status()
             stt_result = stt_resp.json()
