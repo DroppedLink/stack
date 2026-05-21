@@ -249,7 +249,13 @@ async def generate_music(data: MusicGenerateRequest):
             _run_generation(generation.id, config, gen_dir, endpoint, req_id)
         )
         _running_generations.add(task)
-        task.add_done_callback(_running_generations.discard)
+
+        def _on_task_done(t: asyncio.Task):
+            _running_generations.discard(t)
+            if not t.cancelled() and (exc := t.exception()):
+                logger.error("Generation task failed: %s", exc)
+
+        task.add_done_callback(_on_task_done)
 
     result: dict = {"status": "started", "id": generation.id}
     if not was_running:
@@ -731,25 +737,34 @@ _BLOCKED_NETWORKS = [
 ]
 
 
-def _is_private_url(url: str) -> bool:
-    """Check if a URL targets an internal/private network (SSRF protection)."""
+def _resolve_url(url: str) -> tuple[bool, str | None]:
+    """Check if a URL targets a private network and return the resolved IP.
+
+    Returns (is_private, resolved_ip). If is_private is True, the URL should be blocked.
+    """
+    import socket
     try:
         parsed = urlparse(url)
         hostname = parsed.hostname
         if not hostname:
-            return True
+            return True, None
         if hostname.lower() in ("localhost", "localhost.localdomain"):
-            return True
-        import socket
+            return True, None
         resolved = socket.getaddrinfo(hostname, parsed.port or 80, proto=socket.IPPROTO_TCP)
         for family, _type, _proto, _canon, sockaddr in resolved:
             addr = ipaddress.ip_address(sockaddr[0])
             for network in _BLOCKED_NETWORKS:
                 if addr in network:
-                    return True
+                    return True, None
+            return False, str(addr)
     except (socket.gaierror, ValueError, OSError):
-        return True  # unresolvable or invalid → block
-    return False
+        return True, None
+    return True, None
+
+
+def _is_private_url(url: str) -> bool:
+    is_private, _ = _resolve_url(url)
+    return is_private
 
 
 async def _tool_web_search(query: str) -> str:
@@ -769,13 +784,20 @@ async def _tool_web_search(query: str) -> str:
 
 
 async def _tool_web_scrape(url: str, selector: str | None = None) -> str:
-    if _is_private_url(url):
+    is_private, resolved_ip = _resolve_url(url)
+    if is_private:
         return "Error: URL targets a private/internal network"
+    parsed = urlparse(url)
+    # Use the resolved IP directly to prevent DNS rebinding
+    safe_url = parsed._replace(netloc=f"{resolved_ip}:{parsed.port or 80}").geturl()
     async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
         try:
             resp = await client.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; Stack/1.0)"},
+                safe_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; Stack/1.0)",
+                    "Host": parsed.hostname,
+                },
             )
             text = resp.text[:10000]
             clean = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL)

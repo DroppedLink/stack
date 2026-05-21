@@ -1,4 +1,4 @@
-import type { LoRAModel, MusicConfig } from '../types';
+import type { LoRAModel } from '../types';
 
 interface Props {
   loras: LoRAModel[];

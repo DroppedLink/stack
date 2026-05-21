@@ -23,6 +23,15 @@ BACKOFF_INITIAL = 5.0
 BACKOFF_CAP = 60.0
 _MAX_BUFFER_BYTES = 1_000_000
 
+
+def _is_stack_runner(pid: int) -> bool:
+    """Check whether a PID looks like a Stack-managed runner subprocess."""
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_text().replace("\0", " ")
+        return "stack.runners" in cmdline or "stack/runners" in cmdline
+    except (FileNotFoundError, PermissionError):
+        return False
+
 STATE_FILE = Path("stack.state.json")
 
 
@@ -482,8 +491,8 @@ class Supervisor:
                 buffer.append(line.decode("utf-8", errors="replace").rstrip())
                 # Enforce byte limit
                 self._trim_buffer(buffer)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Stream reader for %s failed: %s", model_id, exc)
 
     async def _wait_for_ready(
         self, model_id: str, port: int, timeout_s: float = 60.0
@@ -615,7 +624,7 @@ class Supervisor:
 
     @staticmethod
     async def _reap_port_zombies(port: int):
-        """Kill any orphaned process holding a port before starting a new service."""
+        """Kill any orphaned Stack runner process holding a port before starting a new service."""
         import subprocess
         try:
             result = subprocess.run(
@@ -626,6 +635,12 @@ class Supervisor:
             for pid_str in pids:
                 pid = int(pid_str.strip())
                 if pid != os.getpid():
+                    if not _is_stack_runner(pid):
+                        logger.warning(
+                            "Port %d held by pid %d but it's not a Stack runner — skipping",
+                            port, pid,
+                        )
+                        continue
                     logger.warning("Reaping zombie on port %d (pid %d)", port, pid)
                     try:
                         os.kill(pid, signal.SIGKILL)

@@ -7,7 +7,6 @@ export function GenerationHistory() {
   const [loading, setLoading] = useState(true);
   const [playing, setPlaying] = useState<string | null>(null);
   const [filterStarred, setFilterStarred] = useState(false);
-  const audioRef = useState<HTMLAudioElement | null>(null)[0];
   const [audioEl, setAudioEl] = useState<HTMLAudioElement | null>(null);
 
   const load = async () => {

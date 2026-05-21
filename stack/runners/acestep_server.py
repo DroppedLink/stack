@@ -150,7 +150,7 @@ async def _start_gradio(acestep_dir: Path, port: int, host: str):
     else:
         logger.info("ACE-Step Gradio process started (pid=%d)", _gradio_process.pid)
 
-    print("ACE-Step server ready", flush=True)
+    logger.info("ACE-Step server ready")
 
 
 async def _wait_for_gradio(max_wait: float = 120) -> bool:
@@ -472,9 +472,9 @@ try:
     client.predict({lora_path_repr}, api_name="/load_lora")
     client.predict(True, api_name="/set_use_lora")
     client.predict({lora_strength}, api_name="/set_lora_scale")
-    print("LoRA loaded: {lora_name}", file=sys.stderr)
+    logger.info("LoRA loaded: {lora_name}")
 except Exception as e:
-    print(json.dumps({{"status": "error", "detail": "LoRA load failed: " + str(e)}}))
+    logger.error("LoRA load failed: %s", e)
     raise SystemExit(1)
 '''
             lora_unload_block = '''    # Unload LoRA adapter

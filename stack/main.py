@@ -23,7 +23,10 @@ from stack.database import Database
 from stack.server.api.auth import init_auth
 from stack.server.api.system import router as system_router, init_system, system_status
 from stack.server.api.services import router as services_router, init_services, _register_services
-from stack.server.api.voice import router as voice_router, init_voice, _voices_dir
+from stack.server.api.voice import router as voice_router, init_voice
+from stack.server.api.voice_presets import router as voice_presets_router, _voices_dir
+from stack.server.api.voice_history import router as voice_history_router
+from stack.server.api.voice_batch import router as voice_batch_router
 from stack.server.api.voice_api import init_voice_api, router as voice_api_router
 from stack.server.api.music import router as music_router, init_music
 from stack.server.api.templates import router as templates_router, init_templates
@@ -155,14 +158,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Stack", version="0.1.0", lifespan=lifespan)
 app.add_middleware(RequestIDMiddleware)
+
+# Load CORS origins from config so they take effect at middleware creation time
+_cors_cfg = load_config()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:8080",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:8080",
-    ],
+    allow_origins=_cors_cfg.server.cors_origins,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
     expose_headers=["X-Request-ID"],
@@ -178,6 +179,9 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 app.include_router(system_router, prefix="/api/v1")
 app.include_router(services_router, prefix="/api/v1")
 app.include_router(voice_router, prefix="/api/v1")
+app.include_router(voice_presets_router, prefix="/api/v1")
+app.include_router(voice_history_router, prefix="/api/v1")
+app.include_router(voice_batch_router, prefix="/api/v1")
 app.include_router(music_router, prefix="/api/v1")
 app.include_router(templates_router, prefix="/api/v1")
 app.include_router(conversations_router, prefix="/api/v1")

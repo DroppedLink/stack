@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import { api } from '../api';
 import { useHealthPoll } from '../hooks';
 
@@ -8,14 +8,6 @@ interface Props {
 
 const GRADIO_PORT = 7860;
 
-interface HealthStatus {
-  status: string;
-  gradio_alive: boolean;
-  model_loaded: boolean;
-  gradio_port?: number;
-  init_error?: string | null;
-}
-
 function isSecureContext(): boolean {
   return window.isSecureContext;
 }
@@ -23,7 +15,7 @@ function isSecureContext(): boolean {
 export function MusicStudio({ aceStepRunning }: Props) {
   const [starting, setStarting] = useState(false);
   const health = useHealthPoll('ace-step', 5000);
-  const [healthError, setHealthError] = useState<string | null>(null);
+  const [_healthError, setHealthError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!aceStepRunning) {

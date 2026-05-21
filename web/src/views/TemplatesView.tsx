@@ -49,7 +49,7 @@ export function TemplatesView({ onUseTemplate }: Props) {
 
   const handleUse = async (t: Template) => {
     try {
-      const updated = await api.useTemplate(t.id);
+      await api.useTemplate(t.id);
       const config = JSON.parse(t.config);
       onUseTemplate(t.category, config);
       addToast(`Applied "${t.name}"`, 'success');

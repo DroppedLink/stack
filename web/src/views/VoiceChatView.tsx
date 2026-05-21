@@ -44,12 +44,15 @@ export function VoiceChatView({ models, onStart }: Props) {
 
   useEffect(() => { scrollToBottom(); }, [messages, scrollToBottom]);
 
-  // Cleanup audio blob URLs on unmount
+  // Cleanup audio blob URLs when messages change
   useEffect(() => {
+    const currentUrls = messages
+      .map(m => m.audioUrl)
+      .filter((url): url is string => !!url);
     return () => {
-      messages.forEach((m) => { if (m.audioUrl) URL.revokeObjectURL(m.audioUrl); });
+      currentUrls.forEach(url => URL.revokeObjectURL(url));
     };
-  }, []);
+  }, [messages]);
 
   useEffect(() => {
     api.listConversations('voicechat').then((convos) => {

@@ -1,6 +1,10 @@
 """Lightweight migration runner for SQLite."""
 
+import logging
+
 import aiosqlite
+
+logger = logging.getLogger(__name__)
 
 
 class MigrationRunner:
@@ -56,7 +60,9 @@ class MigrationRunner:
                     try:
                         await self._conn.execute(statement)
                     except aiosqlite.OperationalError as e:
-                        if "duplicate column" not in str(e).lower():
+                        if "duplicate column" in str(e).lower():
+                            logger.debug("Skipping idempotent migration: %s", e)
+                        else:
                             raise
             await self._conn.execute(
                 "INSERT INTO _schema_migrations (version) VALUES (?)",

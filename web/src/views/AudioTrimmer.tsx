@@ -12,7 +12,7 @@ export function AudioTrimmer({ file, onUse, onCancel }: AudioTrimmerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<WaveSurfer | null>(null);
   const regionsRef = useRef<Regions | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [_loading, setLoading] = useState(true);
   const [playing, setPlaying] = useState(false);
   const [duration, setDuration] = useState(0);
   const [regionStart, setRegionStart] = useState(0);

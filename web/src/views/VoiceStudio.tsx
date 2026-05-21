@@ -167,7 +167,7 @@ function ToolsTab({ activeTool, onToolChange, sttRunning, ttsRunning, presets }:
   );
 }
 
-function PresetsTab({ presets, onPresetsChange, ttsRunning }: { presets: VoicePreset[]; onPresetsChange: () => void; ttsRunning: boolean }) {
+function PresetsTab({ presets, onPresetsChange, ttsRunning: _ttsRunning }: { presets: VoicePreset[]; onPresetsChange: () => void; ttsRunning: boolean }) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
@@ -377,7 +377,7 @@ function PresetsTab({ presets, onPresetsChange, ttsRunning }: { presets: VoicePr
   );
 }
 
-function SynthesizeTab({ running, presets, onPresetsChange }: { running: boolean; presets: VoicePreset[]; onPresetsChange: () => void }) {
+function SynthesizeTab({ running, presets, onPresetsChange: _onPresetsChange }: { running: boolean; presets: VoicePreset[]; onPresetsChange: () => void }) {
   const [text, setText] = useState('');
   const [refText, setRefText] = useState('');
   const [speed, setSpeed] = useState(1.0);
@@ -501,6 +501,7 @@ function SynthesizeTab({ running, presets, onPresetsChange }: { running: boolean
         setError('WebSocket connection failed');
         setStreaming(false);
         setStreamProgress('');
+        ws.close();
       };
     } catch (e: any) {
       setError(e.message);

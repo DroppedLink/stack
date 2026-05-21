@@ -13,6 +13,7 @@ All endpoints proxy to vLLM on port 8888.
 """
 
 import json
+import logging
 import os
 import time
 from collections import deque
@@ -25,6 +26,8 @@ from fastapi.responses import Response, StreamingResponse
 
 VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://127.0.0.1:8888")
 PROXY_PORT = int(os.environ.get("LLM_PROXY_PORT", "8000"))
+
+logger = logging.getLogger("stack.llm_proxy")
 
 app = FastAPI(title="Stack LLM Proxy")
 
@@ -125,6 +128,9 @@ async def _stream_request(path: str, headers: dict, body: bytes, mode: str, prom
                 if len(accumulated) < _ACCUMULATE_LIMIT:
                     accumulated.extend(chunk)
                 yield chunk
+        except Exception as exc:
+            logger.warning("LLM proxy stream interrupted: %s", exc)
+            raise
         finally:
             preview, ptokens, ctokens = _parse_sse_response(bytes(accumulated))
             latency_ms = (time.time() - start) * 1000
@@ -299,5 +305,5 @@ async def shutdown():
 
 
 if __name__ == "__main__":
-    print(f"Stack LLM Proxy on port {PROXY_PORT} -> {VLLM_BASE_URL}")
+    logger.info("Stack LLM Proxy on port %d -> %s", PROXY_PORT, VLLM_BASE_URL)
     uvicorn.run(app, host="0.0.0.0", port=PROXY_PORT)

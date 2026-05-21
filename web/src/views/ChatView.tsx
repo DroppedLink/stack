@@ -60,6 +60,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const streamingMsgRef = useRef<{ conversationId: string; msgIndex: number } | null>(null);
+  const conversationIdRef = useRef<string | null>(null);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [showHistory, setShowHistory] = useState(false);
@@ -97,6 +98,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
     try {
       const conv = await api.getConversation(id);
       setConversationId(conv.id);
+      conversationIdRef.current = conv.id;
       setMessages(
         (conv.messages || []).map((m) => ({
           role: m.role as 'user' | 'assistant',
@@ -113,6 +115,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
 
   function startNewChat() {
     streamingMsgRef.current = null;
+    conversationIdRef.current = null;
     setConversationId(null);
     setMessages([]);
     setInput('');
@@ -149,6 +152,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
       try {
         await api.createConversation(currentConvId, title, 'chat');
         setConversationId(currentConvId);
+        conversationIdRef.current = currentConvId;
         setConversations((prev) => [
           { id: currentConvId!, title, category: 'chat', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
           ...prev,
@@ -227,7 +231,7 @@ export function ChatView({ llmRunning, onStart, applyTemplate, onTemplateApplied
 
             setMessages((prev) => {
               const ref = streamingMsgRef.current;
-              if (!ref || ref.conversationId !== currentConvId) return prev;
+              if (!ref || ref.conversationId !== conversationIdRef.current) return prev;
               const updated = [...prev];
               const idx = ref.msgIndex;
               if (idx >= updated.length || updated[idx]?.role !== 'assistant') return prev;

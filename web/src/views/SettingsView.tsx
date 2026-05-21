@@ -155,23 +155,6 @@ export function SettingsView() {
     });
   }
 
-  function toggleServiceEnabled(index: number) {
-    if (!services) return;
-    const updated = [...services];
-    updated[index] = { ...updated[index] };
-    // Toggle by adding/removing "disabled" from capabilities — we store
-    // enabled state by checking if a "__disabled" flag exists in env.
-    // Simpler approach: we just track it in the services list and the
-    // backend decides what to do. For now, just update priority to 0/restore.
-    // Actually, we don't have an "enabled" field on BuiltinService.
-    // Let's use a convention: setting estimated_vram_gb to 0 = disabled.
-    // But that's hacky. Let's just leave the toggle out since there's no
-    // enabled field. We'll show it as a read-only table.
-    // Reconsider: the simplest UX is to allow the user to remove/add services.
-    // For now, we'll show services as read-only since they're defined in config.yaml.
-    void index;
-  }
-
   if (loading) {
     return (
       <div className="flex h-full items-center justify-center">
@@ -298,7 +281,7 @@ export function SettingsView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-50 dark:divide-gray-700/50">
-              {services.map((svc, i) => (
+              {services.map((svc, _) => (
                 <tr key={svc.id} className="group">
                   <td className="py-2 pr-3">
                     <div className="font-medium text-gray-900 dark:text-white">{svc.name}</div>

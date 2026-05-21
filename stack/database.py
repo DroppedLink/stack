@@ -169,6 +169,8 @@ class Database:
         )
         await self._conn.commit()
 
+    _GENERATION_UPDATE_COLUMNS = {"starred", "tags"}
+
     async def update_generation(self, gen_id: str, starred: bool | None = None, tags: list[str] | None = None):
         updates = []
         params = []
@@ -179,6 +181,7 @@ class Database:
             updates.append("tags = ?")
             params.append(json.dumps(tags))
         if updates:
+            assert all(c.split()[0] in self._GENERATION_UPDATE_COLUMNS for c in updates)
             params.append(gen_id)
             await self._conn.execute(
                 f"UPDATE generation_history SET {', '.join(updates)} WHERE id = ?",
