@@ -69,6 +69,7 @@ class BuiltinService:
     note: str = ""
     env: dict[str, str] | None = None
     port: int = 0  # fixed port for the runner; 0 = auto-allocate
+    startup_timeout_s: float = 60.0  # seconds to wait for health check before giving up
 
 
 @dataclass

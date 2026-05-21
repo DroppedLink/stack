@@ -477,7 +477,7 @@ class Supervisor:
                 metadata={"port": port, "runner": service.runner},
             )
         # Wait for the service to become ready
-        ready = await self._wait_for_ready(service.id, port)
+        ready = await self._wait_for_ready(service.id, port, timeout_s=service.startup_timeout_s)
         if not ready:
             logger.warning("Service %s started but not ready; will be monitored by crash recovery", service.id)
         return info
@@ -500,14 +500,27 @@ class Supervisor:
         """Poll a service's health endpoint until it responds or times out."""
         import httpx
         deadline = time.monotonic() + timeout_s
-        async with httpx.AsyncClient(timeout=3) as client:
+        async with httpx.AsyncClient(timeout=5) as client:
             while time.monotonic() < deadline:
                 if self.shutdown_event.is_set():
                     return False
-                if await self._probe_port_with_client(client, port):
-                    logger.info("Service %s is ready on port %d", model_id, port)
-                    return True
-                await asyncio.sleep(2)
+                for host in ("127.0.0.1", "localhost"):
+                    try:
+                        resp = await client.get(f"http://{host}:{port}/health")
+                        if resp.status_code < 500:
+                            logger.info("Service %s is ready on port %d", model_id, port)
+                            return True
+                        # Check if the service reports a permanent failure
+                        try:
+                            body = resp.json()
+                            if body.get("permanently_failed") or body.get("status") == "stopped":
+                                logger.warning("Service %s reports %s — not waiting", model_id, body.get("status"))
+                                return False
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                await asyncio.sleep(3)
         logger.warning("Service %s did not become ready within %.0fs", model_id, timeout_s)
         return False
 
