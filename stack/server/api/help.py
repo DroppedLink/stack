@@ -29,16 +29,18 @@ It orchestrates LLM, image, voice, and music backends through a unified REST API
 12. [Voice — External API (for AI Agents)](#voice--external-api-for-ai-agents)
 13. [Voice — Other Endpoints](#voice--other-endpoints)
 14. [Music — Generation](#music--generation)
-15. [Music — Chat Assistant](#music--chat-assistant)
-16. [Music — Presets, History & Samples](#music--presets-history--samples)
-17. [Music — LoRA Style Models](#music--lora-style-models)
-18. [LLM — OpenAI-Compatible API](#llm--openai-compatible-api)
-19. [LLM — Proxy Routes](#llm--proxy-routes)
-20. [Image Generation](#image-generation)
-21. [Conversations](#conversations)
-22. [Templates](#templates)
-23. [Configuration](#configuration)
-24. [Activity Log](#activity-log)
+15. [Music — Advanced Features](#music--advanced-features)
+16. [Music — Chat Assistant](#music--chat-assistant)
+17. [Music — Presets, History & Samples](#music--presets-history--samples)
+18. [Music — LoRA Style Models](#music--lora-style-models)
+19. [Music — External API (for AI Agents)](#music--external-api-for-ai-agents)
+20. [LLM — OpenAI-Compatible API](#llm--openai-compatible-api)
+21. [LLM — Proxy Routes](#llm--proxy-routes)
+22. [Image Generation](#image-generation)
+23. [Conversations](#conversations)
+24. [Templates](#templates)
+25. [Configuration](#configuration)
+26. [Activity Log](#activity-log)
 
 ---
 
@@ -435,6 +437,9 @@ Powered by ACE-Step 1.5 (~13 GB memory). Stack provides its own REST API for mus
 | config.guidance_scale | float | — | Classifier-free guidance |
 | config.lora_name | string | "" | LoRA style model name |
 | config.lora_strength | float | 1.0 | LoRA strength (0.0–1.0) |
+| config.seed | int | null | Random seed for deterministic generation (enables caching) |
+| config.fade_in | float | 0.0 | Fade-in duration in seconds (0.0–10.0) |
+| config.fade_out | float | 0.0 | Fade-out duration in seconds (0.0–10.0) |
 
 ```bash
 curl -X POST $BASE/api/v1/music/generate \
@@ -457,9 +462,101 @@ curl -X POST $BASE/api/v1/music/generate \
 curl $BASE/api/v1/music/generate/gen_abc123
 # {"id": "gen_abc123", "status": "completed", "audio_path": "..."}
 
-# Get audio
+# Get audio (default MP3)
 curl $BASE/api/v1/music/generate/gen_abc123/audio -o song.mp3
+
+# Get audio in different format
+curl $BASE/api/v1/music/generate/gen_abc123/audio?output_format=wav -o song.wav
+curl $BASE/api/v1/music/generate/gen_abc123/audio?output_format=flac -o song.flac
+curl $BASE/api/v1/music/generate/gen_abc123/audio?output_format=ogg -o song.ogg
+
+# Get waveform visualization (PNG)
+curl $BASE/api/v1/music/generate/gen_abc123/waveform -o waveform.png
 ```
+
+---
+
+## Music — Advanced Features
+
+### Audio Format Conversion
+
+All audio download endpoints support `output_format` query parameter: `wav`, `mp3` (default), `ogg`, `flac`.
+
+```bash
+# Download as FLAC (lossless)
+curl $BASE/api/v1/music/generate/{gen_id}/audio?output_format=flac -o song.flac
+```
+
+### Waveform Preview
+
+Generate a visual waveform PNG for any completed generation. Cached on disk after first request.
+
+```bash
+curl $BASE/api/v1/music/generate/{gen_id}/waveform -o waveform.png
+# Returns: PNG image (640x120)
+```
+
+### Batch Generation
+
+Generate multiple tracks in one request (max 10).
+
+```bash
+curl -X POST $BASE/api/v1/music/generate/batch \
+  -H "Content-Type: application/json" \
+  -d '[
+    {"config": {"title": "Track 1", "caption": "Ambient pad", "duration": 30, "instrumental": true, "seed": 100}},
+    {"config": {"title": "Track 2", "caption": "Jazz trio", "duration": 30, "instrumental": true, "seed": 101}}
+  ]'
+# Response: {"batch_id": "abc123", "generations": [{"id": "...", "status": "started"}, ...]}
+```
+
+### Scheduled Generation
+
+Schedule a generation for a future time (ISO 8601 timestamp).
+
+```bash
+curl -X POST "$BASE/api/v1/music/generate/scheduled?scheduled_for=2026-06-10T08:00:00Z" \
+  -H "Content-Type: application/json" \
+  -d '{"config": {"title": "Morning Track", "caption": "Gentle acoustic", "duration": 60, "instrumental": true}}'
+# Response: {"id": "...", "status": "scheduled", "scheduled_for": "...", "delay_seconds": 3600}
+```
+
+### History Search & Filter
+
+```bash
+# Search by text (searches title, genre, lyrics)
+curl "$BASE/api/v1/music/history?search=lo-fi"
+
+# Filter by genre
+curl "$BASE/api/v1/music/history?genre=Electronic"
+
+# Filter by date range
+curl "$BASE/api/v1/music/history?date_from=2026-06-01&date_to=2026-06-09"
+
+# Combined filters
+curl "$BASE/api/v1/music/history?starred=true&genre=Pop&search=love"
+```
+
+### Response Caching
+
+Generations with `seed` set are automatically cached. Repeating the same config returns instantly.
+
+```bash
+# First request: ~7s generation time
+curl -X POST $BASE/api/v1/music/generate \
+  -H "Content-Type: application/json" \
+  -d '{"config": {"caption": "Test", "duration": 15, "instrumental": true, "seed": 42}}'
+# Response: {"status": "started", "id": "abc123"}
+
+# Second request with same params: instant cache hit (~18ms)
+# Response: {"status": "completed", "id": "abc123", "cached": true, ...}
+```
+
+### Post-Processing
+
+All generations automatically receive:
+- **Volume normalization** — EBU R128 loudness standard (-14 LUFS)
+- **Fade in/out** — Set `fade_in` and `fade_out` in config (seconds)
 
 ---
 
@@ -521,6 +618,85 @@ curl -X POST $BASE/api/v1/music/chat \
 
 Each LoRA has: `name`, `display_name`, `trigger_words`, `strength`, `size_mb`, `description`.
 Use `lora_name` in the generate config to apply a style model.
+
+---
+
+## Music — External API (for AI Agents)
+
+JSON-based endpoints for programmatic music generation. **Requires Bearer token auth.**
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/v1/music/external/health` | Service health with model state, gen count, avg time |
+| GET | `/api/v1/music/external/loras` | List available LoRA style models |
+| POST | `/api/v1/music/external/generate` | Start music generation (JSON body) |
+| GET | `/api/v1/music/external/generate/{id}` | Poll generation status |
+| GET | `/api/v1/music/external/generate/{id}/audio` | Download audio (`?output_format=wav\|mp3\|ogg\|flac`) |
+| GET | `/api/v1/music/external/generate/{id}/waveform` | Waveform preview (PNG) |
+| POST | `/api/v1/music/external/generate/batch` | Batch generation (max 10 configs) |
+| GET | `/api/v1/music/external/history` | History with search/filter params |
+
+**Health check:**
+```bash
+curl $BASE/api/v1/music/external/health \
+  -H "Authorization: Bearer YOUR_API_KEY"
+# {"status": "ok", "model_loaded": true, "generations_completed": 42, "average_generation_time_seconds": 4.2}
+```
+
+**Generate music:**
+```bash
+curl -X POST $BASE/api/v1/music/external/generate \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "config": {
+      "title": "My Song",
+      "caption": "Upbeat funk with bass guitar and horns",
+      "genre": "Funk",
+      "tempo": "110",
+      "duration": 30,
+      "instrumental": true,
+      "seed": 999
+    }
+  }'
+# Response: {"id": "abc123", "status": "started", "config": {...}}
+```
+
+**Poll status:**
+```bash
+curl $BASE/api/v1/music/external/generate/abc123 \
+  -H "Authorization: Bearer YOUR_API_KEY"
+# {"id": "abc123", "status": "completed", "audio_path": "..."}
+```
+
+**Download audio (with format conversion):**
+```bash
+# MP3 (default)
+curl $BASE/api/v1/music/external/generate/abc123/audio \
+  -H "Authorization: Bearer YOUR_API_KEY" -o song.mp3
+
+# WAV (lossless)
+curl "$BASE/api/v1/music/external/generate/abc123/audio?output_format=wav" \
+  -H "Authorization: Bearer YOUR_API_KEY" -o song.wav
+```
+
+**Batch generation:**
+```bash
+curl -X POST $BASE/api/v1/music/external/generate/batch \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"generations": [
+    {"title": "Track 1", "caption": "Ambient", "duration": 15, "instrumental": true},
+    {"title": "Track 2", "caption": "Rock", "duration": 15, "instrumental": true}
+  ]}'
+# Response: {"batch_id": "xyz", "generations": [{"id": "...", "status": "started"}, ...]}
+```
+
+**History with filters:**
+```bash
+curl "$BASE/api/v1/music/external/history?genre=Funk&search=bass&limit=10" \
+  -H "Authorization: Bearer YOUR_API_KEY"
+```
 
 ---
 
