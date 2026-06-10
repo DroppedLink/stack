@@ -94,7 +94,7 @@ services:
     priority: 7
     capabilities: [text_to_image, image_to_image, lora]
     port: 8014
-    startup_timeout_s: 180
+    startup_timeout_s: 300
 
 api_keys:
   - "stack-dev-key-change-me"

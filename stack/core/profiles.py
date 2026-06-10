@@ -108,7 +108,7 @@ class DiffusersProfile(ModelProfile):
     ) -> LaunchSpec:
         cmd = [
             "python", "-m", "stack.runners.diffusers_server",
-            "--model-path", model.path,
+            "--model", model.id,
             "--port", str(port),
             "--host", "0.0.0.0",
         ]

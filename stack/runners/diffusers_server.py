@@ -418,15 +418,44 @@ async def info():
     }
 
 
+def _resolve_model_path(model_name: str) -> str:
+    """Resolve a model name to its filesystem path by searching watched directories."""
+    if not model_name:
+        return ""
+    # If it's already a valid directory path, use it directly
+    if Path(model_name).is_dir():
+        return model_name
+
+    # Search common model directories
+    search_dirs = [
+        Path.home() / "models" / "image",
+        Path.home() / "models" / "multimodal",
+        Path.home() / "models",
+    ]
+    for search_dir in search_dirs:
+        if not search_dir.is_dir():
+            continue
+        candidate = search_dir / model_name
+        if candidate.is_dir() and (candidate / "model_index.json").exists():
+            logger.info("Resolved model '%s' to %s", model_name, candidate)
+            return str(candidate)
+
+    logger.warning("Could not resolve model '%s' to a filesystem path", model_name)
+    return model_name
+
+
 def main():
     parser = argparse.ArgumentParser(description="Diffusers image generation runner")
-    parser.add_argument("--model-path", type=str, default="", help="Path to the Diffusers model directory")
+    parser.add_argument("--model", type=str, default="", help="Model name or path")
     parser.add_argument("--port", type=int, default=8005, help="Port to serve on")
     parser.add_argument("--host", default="0.0.0.0", help="Host to bind to")
     args = parser.parse_args()
 
+    # Resolve model name to filesystem path
+    model_path = _resolve_model_path(args.model)
+
     # Store model_path on app.state so the lifespan can pick it up
-    app.state.model_path = args.model_path
+    app.state.model_path = model_path
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     uvicorn.run(app, host=args.host, port=args.port)
