@@ -605,6 +605,236 @@ class Database:
             scheduled_for=row["scheduled_for"] if "scheduled_for" in keys else None,
         )
 
+    # --- Image Presets ---
+
+    async def save_image_preset(self, name: str, config: "ImageConfig") -> "ImagePreset":
+        from stack.models import ImagePreset
+        preset_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        await self._conn.execute(
+            """INSERT INTO image_presets
+               (id, name, config, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (preset_id, name, json.dumps(config.model_dump()), now, now),
+        )
+        await self._conn.commit()
+        return ImagePreset(id=preset_id, name=name, config=config, created_at=now, updated_at=now)
+
+    async def list_image_presets(self, limit: int = 50, offset: int = 0) -> list["ImagePreset"]:
+        cursor = await self._conn.execute("SELECT * FROM image_presets ORDER BY name LIMIT ? OFFSET ?", (limit, offset))
+        rows = await cursor.fetchall()
+        return [self._row_to_image_preset(r) for r in rows]
+
+    async def get_image_preset(self, preset_id: str) -> "ImagePreset | None":
+        cursor = await self._conn.execute(
+            "SELECT * FROM image_presets WHERE id = ?", (preset_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_image_preset(row) if row else None
+
+    async def update_image_preset(self, preset_id: str, name: str | None = None,
+                                   config: "ImageConfig | None" = None) -> "ImagePreset | None":
+        now = datetime.now(timezone.utc).isoformat()
+        if name is not None:
+            await self._conn.execute(
+                "UPDATE image_presets SET name = ?, updated_at = ? WHERE id = ?",
+                (name, now, preset_id),
+            )
+        if config is not None:
+            await self._conn.execute(
+                "UPDATE image_presets SET config = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(config.model_dump()), now, preset_id),
+            )
+        await self._conn.commit()
+        return await self.get_image_preset(preset_id)
+
+    async def delete_image_preset(self, preset_id: str) -> bool:
+        cursor = await self._conn.execute(
+            "DELETE FROM image_presets WHERE id = ?", (preset_id,)
+        )
+        await self._conn.commit()
+        return cursor.rowcount > 0
+
+    @staticmethod
+    def _row_to_image_preset(row) -> "ImagePreset":
+        from stack.models import ImagePreset, ImageConfig
+        config_data = json.loads(row["config"]) if row["config"] else {}
+        return ImagePreset(
+            id=row["id"],
+            name=row["name"],
+            config=ImageConfig(**config_data),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    # --- Image History ---
+
+    async def save_image_generation(self, config: "ImageConfig",
+                                     gen_id: str | None = None,
+                                     scheduled_for: str | None = None) -> "ImageGeneration":
+        from stack.models import ImageGeneration
+        if gen_id is None:
+            gen_id = str(uuid.uuid4())[:8]
+        now = datetime.now(timezone.utc).isoformat()
+        status = "scheduled" if scheduled_for else "pending"
+        await self._conn.execute(
+            """INSERT INTO image_history
+               (id, prompt, negative_prompt, width, height,
+                num_inference_steps, guidance_scale, seed, num_images,
+                lora_name, lora_strength, output_format, scheduler,
+                image_paths, status, created_at, starred, tags,
+                generation_time_seconds, scheduled_for)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', 0, ?)""",
+            (gen_id, config.prompt, config.negative_prompt,
+             config.width, config.height,
+             config.num_inference_steps, config.guidance_scale,
+             config.seed, config.num_images,
+             config.lora_name, config.lora_strength,
+             config.output_format, config.scheduler,
+             json.dumps([]), status, now, scheduled_for),
+        )
+        await self._conn.commit()
+        return ImageGeneration(id=gen_id, config=config, created_at=now,
+                               status=status, scheduled_for=scheduled_for)
+
+    async def get_image_generation(self, gen_id: str) -> "ImageGeneration | None":
+        cursor = await self._conn.execute(
+            "SELECT * FROM image_history WHERE id = ?", (gen_id,)
+        )
+        row = await cursor.fetchone()
+        return self._row_to_image_generation(row) if row else None
+
+    async def update_image_generation_status(self, gen_id: str, status: str,
+                                              image_paths: list[str] | None = None,
+                                              scheduled_for: str | None = ...):
+        """Update an image generation's status.
+
+        Args:
+            gen_id: Generation ID
+            status: New status string
+            image_paths: Optional list of image file paths
+            scheduled_for: Pass a string to set, None to clear, or ... (default) to leave unchanged.
+        """
+        updates = ["status = ?"]
+        params: list = [status]
+        if image_paths is not None:
+            updates.append("image_paths = ?")
+            params.append(json.dumps(image_paths))
+        if scheduled_for is not ...:
+            updates.append("scheduled_for = ?")
+            params.append(scheduled_for)
+        params.append(gen_id)
+        await self._conn.execute(
+            f"UPDATE image_history SET {', '.join(updates)} WHERE id = ?",
+            params,
+        )
+        await self._conn.commit()
+
+    async def get_scheduled_image_generations(self) -> list["ImageGeneration"]:
+        """Return all image generations with status='scheduled'."""
+        cursor = await self._conn.execute(
+            "SELECT * FROM image_history WHERE status = 'scheduled' ORDER BY scheduled_for",
+        )
+        rows = await cursor.fetchall()
+        return [self._row_to_image_generation(r) for r in rows]
+
+    async def list_image_generations(
+        self,
+        starred_only: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+        search: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> list["ImageGeneration"]:
+        """List image generations with optional SQL-level filtering."""
+        base = "SELECT * FROM image_history"
+        conditions = []
+        params = []
+
+        if starred_only:
+            conditions.append("starred = 1")
+
+        if search:
+            conditions.append("(prompt LIKE ? OR negative_prompt LIKE ?)")
+            term = f"%{search}%"
+            params.extend([term, term])
+
+        if width is not None:
+            conditions.append("width = ?")
+            params.append(width)
+
+        if height is not None:
+            conditions.append("height = ?")
+            params.append(height)
+
+        if date_from:
+            conditions.append("created_at >= ?")
+            params.append(date_from)
+
+        if date_to:
+            conditions.append("created_at <= ?")
+            params.append(f"{date_to}T23:59:59")
+
+        where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+        q = f"{base}{where} ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+        cursor = await self._conn.execute(q, params)
+        rows = await cursor.fetchall()
+        return [self._row_to_image_generation(r) for r in rows]
+
+    async def delete_image_generation(self, gen_id: str):
+        await self._conn.execute("DELETE FROM image_history WHERE id = ?", (gen_id,))
+        await self._conn.commit()
+
+    async def update_image_generation(self, gen_id: str, starred: bool | None = None, tags: list[str] | None = None):
+        updates = []
+        params = []
+        if starred is not None:
+            updates.append("starred = ?")
+            params.append(int(starred))
+        if tags is not None:
+            updates.append("tags = ?")
+            params.append(json.dumps(tags))
+        if updates:
+            params.append(gen_id)
+            await self._conn.execute(
+                f"UPDATE image_history SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            await self._conn.commit()
+
+    @staticmethod
+    def _row_to_image_generation(row) -> "ImageGeneration":
+        from stack.models import ImageGeneration, ImageConfig
+        keys = row.keys()
+        return ImageGeneration(
+            id=row["id"],
+            config=ImageConfig(
+                prompt=row["prompt"],
+                negative_prompt=row["negative_prompt"] or "",
+                width=row["width"] if "width" in keys else 1024,
+                height=row["height"] if "height" in keys else 1024,
+                num_inference_steps=row["num_inference_steps"] if "num_inference_steps" in keys else 28,
+                guidance_scale=row["guidance_scale"] if "guidance_scale" in keys else 3.5,
+                seed=row["seed"],
+                num_images=row["num_images"] if "num_images" in keys else 1,
+                lora_name=row["lora_name"] if "lora_name" in keys else "",
+                lora_strength=row["lora_strength"] if "lora_strength" in keys else 1.0,
+                output_format=row["output_format"] if "output_format" in keys else "png",
+                scheduler=row["scheduler"] if "scheduler" in keys else "",
+            ),
+            image_paths=json.loads(row["image_paths"]) if row["image_paths"] else [],
+            status=row["status"],
+            created_at=row["created_at"],
+            starred=bool(row["starred"]),
+            tags=json.loads(row["tags"]) if row["tags"] else [],
+            generation_time_seconds=row["generation_time_seconds"] if "generation_time_seconds" in keys else 0,
+            scheduled_for=row["scheduled_for"] if "scheduled_for" in keys else None,
+        )
+
     # --- Activity Log ---
 
     async def log_activity(

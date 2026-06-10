@@ -30,6 +30,8 @@ from stack.server.api.voice_batch import router as voice_batch_router
 from stack.server.api.voice_api import init_voice_api, router as voice_api_router
 from stack.server.api.music import router as music_router, init_music, _start_scheduled_checker
 from stack.server.api.music_api import init_music_api, router as music_api_router
+from stack.server.api.image import router as image_router, init_image, _start_scheduled_checker as _start_image_scheduled_checker
+from stack.server.api.image_api import init_image_api, router as image_api_router
 from stack.server.api.templates import router as templates_router, init_templates
 from stack.server.api.conversations import router as conversations_router, init_conversations
 from stack.server.api.help import help_endpoint
@@ -116,10 +118,13 @@ async def lifespan(app: FastAPI):
     init_voice(supervisor, config, db, arbiter)
     init_music(supervisor, config, db, arbiter)
     await _start_scheduled_checker()
+    init_image(supervisor, config, db, arbiter)
+    await _start_image_scheduled_checker()
     init_templates(db)
     init_conversations(db)
     init_voice_api(supervisor, db, _voices_dir(), config, arbiter)
     init_music_api(supervisor, db, config, arbiter)
+    init_image_api(supervisor, db, config, arbiter)
     init_auth(config.api_keys)
 
     app.state.arbiter = arbiter
@@ -195,6 +200,8 @@ app.include_router(voice_history_router, prefix="/api/v1")
 app.include_router(voice_batch_router, prefix="/api/v1")
 app.include_router(music_router, prefix="/api/v1")
 app.include_router(music_api_router)
+app.include_router(image_router, prefix="/api/v1")
+app.include_router(image_api_router)
 app.include_router(templates_router, prefix="/api/v1")
 app.include_router(conversations_router, prefix="/api/v1")
 app.include_router(voice_api_router)

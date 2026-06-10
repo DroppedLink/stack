@@ -14,6 +14,7 @@ const SystemMonitor = lazy(() => import('./views/SystemMonitor').then(m => ({ de
 const VoiceStudio = lazy(() => import('./views/VoiceStudio').then(m => ({ default: m.VoiceStudio })));
 const MusicStudio = lazy(() => import('./views/MusicStudio').then(m => ({ default: m.MusicStudio })));
 const MusicWizard = lazy(() => import('./views/MusicWizard').then(m => ({ default: m.MusicWizard })));
+const ImageStudio = lazy(() => import('./views/ImageStudio').then(m => ({ default: m.ImageStudio })));
 const HelpHub = lazy(() => import('./views/HelpHub').then(m => ({ default: m.HelpHub })));
 const ChatView = lazy(() => import('./views/ChatView').then(m => ({ default: m.ChatView })));
 const VoiceChatView = lazy(() => import('./views/VoiceChatView').then(m => ({ default: m.VoiceChatView })));
@@ -21,13 +22,14 @@ const ActivityView = lazy(() => import('./views/ActivityView').then(m => ({ defa
 const TemplatesView = lazy(() => import('./views/TemplatesView').then(m => ({ default: m.TemplatesView })));
 const SettingsView = lazy(() => import('./views/SettingsView').then(m => ({ default: m.SettingsView })));
 
-type View = 'overview' | 'catalog' | 'voice' | 'music' | 'chat' | 'voicechat' | 'planner' | 'monitor' | 'help' | 'activity' | 'library' | 'settings';
+type View = 'overview' | 'catalog' | 'voice' | 'music' | 'image' | 'chat' | 'voicechat' | 'planner' | 'monitor' | 'help' | 'activity' | 'library' | 'settings';
 
 const navItems: { key: View; label: string }[] = [
   { key: 'overview', label: 'Overview' },
   { key: 'catalog', label: 'Models' },
   { key: 'voice', label: 'Voice' },
   { key: 'music', label: 'Music' },
+  { key: 'image', label: 'Image' },
   { key: 'chat', label: 'Chat' },
   { key: 'voicechat', label: 'Voice Chat' },
   { key: 'planner', label: 'Planner' },
@@ -50,8 +52,8 @@ function AppContent() {
   const { addToast } = useToast();
   const { theme, toggle } = useTheme();
 
-  const viewKeys: Record<string, View> = { '1': 'overview', '2': 'catalog', '3': 'chat', '4': 'voice', '5': 'music', '6': 'activity', '7': 'planner', '8': 'monitor', '9': 'help', '0': 'library', 'v': 'voicechat', 's': 'settings' };
-  const keyLabels: Record<View, string> = { overview: '1', catalog: '2', chat: '3', voice: '4', music: '5', activity: '6', planner: '7', monitor: '8', library: '0', voicechat: 'v', settings: 's', help: '9' };
+  const viewKeys: Record<string, View> = { '1': 'overview', '2': 'catalog', '3': 'chat', '4': 'voice', '5': 'music', '6': 'image', '7': 'planner', '8': 'monitor', '9': 'help', '0': 'library', 'v': 'voicechat', 's': 'settings', 'a': 'activity' };
+  const keyLabels: Record<View, string> = { overview: '1', catalog: '2', chat: '3', voice: '4', music: '5', image: '6', planner: '7', monitor: '8', library: '0', voicechat: 'v', settings: 's', help: '9', activity: 'a' };
 
   const shortcuts = useCallback(() => ({
     ...Object.fromEntries(Object.entries(viewKeys).map(([k, v]) => [k, () => { setView(v); setSelectedModel(null); setManualMode(false); }])),
@@ -213,6 +215,12 @@ function AppContent() {
                 onTemplateApplied={() => setApplyTemplate(null)}
               />
             )}
+          </ErrorBoundary>
+        ) : view === 'image' ? (
+          <ErrorBoundary>
+            <ImageStudio
+              fluxDevRunning={models.some((m) => m.id === 'flux-dev' && m.status === 'running')}
+            />
           </ErrorBoundary>
         ) : view === 'chat' ? (
           <ErrorBoundary>

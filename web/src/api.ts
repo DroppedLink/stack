@@ -1,4 +1,4 @@
-import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry, Template, ConfigResponse, ConfigUpdateRequest, Conversation, ConversationMessage, VoiceConversationResponse } from './types';
+import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry, Template, ConfigResponse, ConfigUpdateRequest, Conversation, ConversationMessage, VoiceConversationResponse, ImageConfig, ImageGeneration, ImagePreset, ImageHistoryQueryParams } from './types';
 
 const BASE = '/api/v1';
 
@@ -157,6 +157,53 @@ export const api = {
     request<{ status: string; sample: MusicSample }>('/music/samples', { method: 'POST', body: data }),
   deleteMusicSample: (id: string) =>
     request<{ status: string }>(`/music/samples/${id}`, { method: 'DELETE' }),
+
+  // Image
+  generateImage: (config: ImageConfig) =>
+    request<{ status: string; id: string; auto_started?: string }>('/image/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config }),
+    }),
+  getImageGeneration: (id: string) =>
+    request<ImageGeneration>(`/image/generate/${id}`),
+  getImageFileUrl: (id: string, index: number, format?: string) =>
+    `/api/v1/image/generate/${id}/image/${index}${format ? '?output_format=' + format : ''}`,
+  getImageThumbnailUrl: (id: string, index: number) =>
+    `/api/v1/image/generate/${id}/thumbnail/${index}`,
+  listImageHistory: (params?: ImageHistoryQueryParams) => {
+    const searchParams = new URLSearchParams();
+    if (params?.search) searchParams.set('search', params.search);
+    if (params?.width) searchParams.set('width', String(params.width));
+    if (params?.height) searchParams.set('height', String(params.height));
+    if (params?.starred) searchParams.set('starred', 'true');
+    if (params?.date_from) searchParams.set('date_from', params.date_from);
+    if (params?.date_to) searchParams.set('date_to', params.date_to);
+    if (params?.limit) searchParams.set('limit', String(params.limit));
+    if (params?.offset) searchParams.set('offset', String(params.offset));
+    const qs = searchParams.toString();
+    return request<ImageGeneration[]>(`/image/history${qs ? '?' + qs : ''}`);
+  },
+  updateImageHistory: (id: string, data: { starred?: boolean; tags?: string[] }) =>
+    request<{ status: string }>(`/image/history/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+  deleteImageHistory: (id: string) =>
+    request<{ status: string }>(`/image/history/${id}`, { method: 'DELETE' }),
+  listImagePresets: () =>
+    request<ImagePreset[]>('/image/presets'),
+  createImagePreset: (name: string, config: ImageConfig) =>
+    request<{ status: string; preset: ImagePreset }>('/image/presets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, config }),
+    }),
+  deleteImagePreset: (id: string) =>
+    request<{ status: string }>(`/image/presets/${id}`, { method: 'DELETE' }),
+  listImageLoras: () =>
+    request<LoRAModel[]>('/image/loras'),
 
 
   // Templates

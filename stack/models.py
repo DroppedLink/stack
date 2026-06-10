@@ -426,6 +426,217 @@ class VoiceHistoryUpdateRequest(BaseModel):
         },
     }
 
+
+# --- Image Generation Models ---
+
+
+class ImageConfig(BaseModel):
+    """Configuration for image generation."""
+
+    prompt: str = Field(
+        ...,
+        description="Text prompt describing the desired image",
+    )
+    negative_prompt: str = Field(
+        default="",
+        description="What to avoid in generation",
+    )
+    width: int = Field(
+        default=1024,
+        ge=256,
+        le=2048,
+        description="Image width in pixels (256-2048)",
+    )
+    height: int = Field(
+        default=1024,
+        ge=256,
+        le=2048,
+        description="Image height in pixels (256-2048)",
+    )
+    num_inference_steps: int = Field(
+        default=28,
+        ge=1,
+        le=100,
+        description="Number of inference steps (1-100)",
+    )
+    guidance_scale: float = Field(
+        default=3.5,
+        ge=0.0,
+        le=50.0,
+        description="Guidance scale for generation (0.0-50.0)",
+    )
+    seed: int | None = Field(
+        default=None,
+        ge=0,
+        description="Random seed for deterministic generation (enables caching)",
+    )
+    num_images: int = Field(
+        default=1,
+        ge=1,
+        le=4,
+        description="Number of images to generate (1-4)",
+    )
+    lora_name: str = Field(
+        default="",
+        max_length=200,
+        description="LoRA adapter name for style transfer",
+    )
+    lora_strength: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="LoRA strength (0.0-1.0)",
+    )
+    output_format: str = Field(
+        default="png",
+        description="Output format (png, jpeg, webp)",
+    )
+    scheduler: str = Field(
+        default="",
+        description="Optional scheduler override",
+    )
+
+
+class ImagePreset(BaseModel):
+    id: str = ""
+    name: str = ""
+    config: ImageConfig | None = None
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class ImageGeneration(BaseModel):
+    id: str = ""
+    config: ImageConfig | None = None
+    image_paths: list[str] = []
+    status: str = "pending"
+    created_at: str = ""
+    starred: bool = False
+    tags: list[str] = []
+    generation_time_seconds: float = 0
+    scheduled_for: str | None = None
+
+
+class ImageGenerateRequest(BaseModel):
+    """Request body for POST /image/generate.
+
+    Accepts either a top-level ImageConfig as the body or a JSON object
+    with a ``config`` key containing the ImageConfig. This preserves the
+    existing API contract where both shapes are valid.
+    """
+
+    config: ImageConfig = Field(
+        ...,
+        description="Image generation configuration",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "config": {
+                        "prompt": "A serene mountain landscape at sunset",
+                        "width": 1024,
+                        "height": 768,
+                        "num_inference_steps": 28,
+                        "guidance_scale": 3.5,
+                    },
+                },
+            ],
+        },
+    }
+
+
+class ImagePresetCreateRequest(BaseModel):
+    """Request body for POST /image/presets."""
+
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        description="Display name for the preset",
+    )
+    config: ImageConfig = Field(
+        default_factory=ImageConfig,
+        description="Image configuration for this preset",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "name": "Landscape Wide",
+                    "config": {
+                        "prompt": "A scenic landscape",
+                        "width": 1024,
+                        "height": 768,
+                        "guidance_scale": 3.5,
+                    },
+                },
+            ],
+        },
+    }
+
+
+class ImagePresetUpdateRequest(BaseModel):
+    """Request body for PATCH /image/presets/{preset_id}."""
+
+    name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="New display name for the preset",
+    )
+    config: ImageConfig | None = Field(
+        default=None,
+        description="Updated image configuration",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "name": "Updated Preset Name",
+                    "config": {"width": 768, "height": 1024},
+                },
+            ],
+        },
+    }
+
+
+class ImageHistoryUpdateRequest(BaseModel):
+    """Request body for PATCH /image/history/{gen_id}."""
+
+    starred: bool | None = Field(
+        default=None,
+        description="Star/unstar the generation",
+    )
+    tags: list[str] | None = Field(
+        default=None,
+        max_length=20,
+        description="Tags to assign (max 20 items)",
+    )
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _validate_tag_items(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
+        for tag in v:
+            if not isinstance(tag, str):
+                raise ValueError(f"Each tag must be a string, got {type(tag).__name__}")
+            if len(tag) > 100:
+                raise ValueError(f"Tag too long ({len(tag)} chars), max 100: {tag[:50]}")
+        return v
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {"starred": True, "tags": ["landscape", "sunset"]},
+            ],
+        },
+    }
+
 class TemplateCreate(BaseModel):
     """Request body for POST /templates."""
     name: str = Field(..., min_length=1, max_length=200, description='Template name')

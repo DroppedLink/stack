@@ -84,5 +84,17 @@ services:
       VLLM_GPU_MEMORY_UTILIZATION: "0.62"
     note: "INT4 quantized. Custom proxy on port 8000 for thinking/fast modes."
 
+  - id: flux-dev
+    name: "Flux Dev (FP8)"
+    type: image_gen
+    backend: diffusers
+    runner: stack.runners.diffusers_server
+    model_name: flux-dev-fp8
+    estimated_vram_gb: 16
+    priority: 7
+    capabilities: [text_to_image, image_to_image, lora]
+    port: 8014
+    startup_timeout_s: 180
+
 api_keys:
   - "stack-dev-key-change-me"

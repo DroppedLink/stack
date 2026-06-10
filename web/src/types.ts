@@ -213,6 +213,52 @@ export interface MusicHistoryQueryParams {
   offset?: number;
 }
 
+export interface ImageConfig {
+  prompt: string;
+  negative_prompt: string;
+  width: number;
+  height: number;
+  num_inference_steps: number;
+  guidance_scale: number;
+  seed: number | null;
+  num_images: number;
+  lora_name: string;
+  lora_strength: number;
+  output_format: 'png' | 'jpeg' | 'webp';
+  scheduler: string;
+}
+
+export interface ImageGeneration {
+  id: string;
+  config: ImageConfig;
+  image_paths: string[];
+  status: string;
+  created_at: string;
+  starred: boolean;
+  tags: string[];
+  generation_time_seconds: number;
+  scheduled_for: string | null;
+}
+
+export interface ImagePreset {
+  id: string;
+  name: string;
+  config: ImageConfig;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ImageHistoryQueryParams {
+  search?: string;
+  width?: number;
+  height?: number;
+  starred?: boolean;
+  date_from?: string;
+  date_to?: string;
+  limit?: number;
+  offset?: number;
+}
+
 export interface MusicConfigCard {
   id: string;
   config: MusicConfig;
