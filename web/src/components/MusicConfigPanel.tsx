@@ -9,11 +9,12 @@ interface Props {
   onDelete: (id: string) => void;
   onClone: (id: string) => void;
   onGenerate: (id: string) => void;
+  onSchedule?: (id: string, scheduledFor: string) => void;
   onSendToLLM: (id: string) => void;
   onSavePreset: (id: string, name: string) => void;
 }
 
-export function MusicConfigPanel({ cards, loras, onSelect, onUpdate, onDelete, onClone, onGenerate, onSendToLLM, onSavePreset }: Props) {
+export function MusicConfigPanel({ cards, loras, onSelect, onUpdate, onDelete, onClone, onGenerate, onSchedule, onSendToLLM, onSavePreset }: Props) {
   return (
     <div className="flex h-full flex-col border-l border-gray-200 dark:border-gray-800">
       <div className="flex items-center justify-between border-b border-gray-200 dark:border-gray-800 px-4 py-2">
@@ -36,6 +37,7 @@ export function MusicConfigPanel({ cards, loras, onSelect, onUpdate, onDelete, o
               onDelete={() => onDelete(card.id)}
               onClone={() => onClone(card.id)}
               onGenerate={() => onGenerate(card.id)}
+              onSchedule={onSchedule ? (scheduledFor) => onSchedule(card.id, scheduledFor) : undefined}
               onSendToLLM={() => onSendToLLM(card.id)}
               onSavePreset={(name) => onSavePreset(card.id, name)}
             />

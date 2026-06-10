@@ -1,19 +1,12 @@
 import { useState, useEffect, useRef } from 'react';
-import type { VoicePreset } from '../types';
-
-interface BatchJob {
-  id: string;
-  status: string;
-  total: number;
-  completed: number;
-  error: string | null;
-}
+import type { VoicePreset, VoiceBatchJob } from '../types';
+import { api } from '../api';
 
 export function BatchGeneration({ ttsRunning, presets }: { ttsRunning: boolean; presets: VoicePreset[] }) {
   const [texts, setTexts] = useState('');
   const [presetId, setPresetId] = useState<string>('');
   const [jobId, setJobId] = useState<string | null>(null);
-  const [job, setJob] = useState<BatchJob | null>(null);
+  const [job, setJob] = useState<VoiceBatchJob | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [starting, setStarting] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -27,26 +20,13 @@ export function BatchGeneration({ ttsRunning, presets }: { ttsRunning: boolean; 
     setStarting(true);
     try {
       const lines = texts.split('\n').map(l => l.trim()).filter(Boolean);
-      const resp = await fetch('/api/v1/voice/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          texts: lines,
-          preset_id: presetId || null,
-        }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ detail: 'Failed' }));
-        throw new Error(err.detail || 'Failed');
-      }
-      const data = await resp.json();
+      const data = await api.startVoiceBatch(lines, presetId || null);
       setJobId(data.job_id);
 
       // Poll for status
       pollRef.current = setInterval(async () => {
         try {
-          const statusResp = await fetch(`/api/v1/voice/batch/${data.job_id}`);
-          const statusData = await statusResp.json();
+          const statusData = await api.getVoiceBatchStatus(data.job_id);
           setJob(statusData);
           if (statusData.status === 'completed' || statusData.status === 'failed') {
             if (pollRef.current) clearInterval(pollRef.current);
@@ -54,7 +34,7 @@ export function BatchGeneration({ ttsRunning, presets }: { ttsRunning: boolean; 
         } catch {}
       }, 2000);
     } catch (e: any) {
-      alert(e.message || 'Failed to start batch');
+      alert(e?.detail || e.message || 'Failed to start batch');
     } finally {
       setStarting(false);
     }
@@ -64,9 +44,7 @@ export function BatchGeneration({ ttsRunning, presets }: { ttsRunning: boolean; 
     if (!jobId || !job || job.status !== 'completed') return;
     setDownloading(true);
     try {
-      const resp = await fetch(`/api/v1/voice/batch/${jobId}/download`);
-      if (!resp.ok) throw new Error('Download failed');
-      const blob = await resp.blob();
+      const { blob } = await api.downloadVoiceBatch(jobId);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -74,7 +52,7 @@ export function BatchGeneration({ ttsRunning, presets }: { ttsRunning: boolean; 
       a.click();
       URL.revokeObjectURL(url);
     } catch (e: any) {
-      alert(e.message);
+      alert(e?.detail || e.message || 'Download failed');
     } finally {
       setDownloading(false);
     }

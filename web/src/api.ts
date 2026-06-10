@@ -1,4 +1,4 @@
-import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry, Template, ConfigResponse, ConfigUpdateRequest, Conversation, ConversationMessage, VoiceConversationResponse, ImageConfig, ImageGeneration, ImagePreset, ImageHistoryQueryParams } from './types';
+import type { ModelInfo, SystemStatus, EvaluateResponse, PlanResponse, VoicePreset, GenerationRecord, PronunciationEntry, VllmStats, RequestLogEntry, MusicConfig, MusicPreset, MusicGeneration, MusicSample, LoRAModel, ActivityEntry, Template, ConfigResponse, ConfigUpdateRequest, Conversation, ConversationMessage, VoiceConversationResponse, ImageConfig, ImageGeneration, ImagePreset, ImageHistoryQueryParams, VoiceBatchJob, DialoguePreview, AmbientTrack, BatchResult, ScheduledResult } from './types';
 
 const BASE = '/api/v1';
 
@@ -266,4 +266,119 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ role, content, reasoning: reasoning || null, audio_url: audioUrl || null }),
     }),
+
+  // --- Voice: Batch ---
+
+  startVoiceBatch: (texts: string[], presetId?: string | null) =>
+    request<{ job_id: string; total: number }>('/voice/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ texts, preset_id: presetId || null }),
+    }),
+  getVoiceBatchStatus: (jobId: string) =>
+    request<VoiceBatchJob>(`/voice/batch/${jobId}`),
+  downloadVoiceBatch: (jobId: string) =>
+    requestBlob(`/voice/batch/${jobId}/download`),
+
+  // --- Voice: Compare ---
+
+  compareVoice: (presetId: string, text: string) => {
+    const fd = new FormData();
+    fd.append('text', text);
+    return requestBlob(`/voice/compare/${presetId}`, { method: 'POST', body: fd });
+  },
+
+  // --- Voice: Dialogue ---
+
+  previewDialogue: (script: string, speakerPresets: Record<string, string>) =>
+    request<DialoguePreview>('/voice/dialogue/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ script, speaker_presets: speakerPresets }),
+    }),
+  synthesizeDialogue: (script: string, speakerPresets: Record<string, string>) =>
+    requestBlob('/voice/dialogue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ script, speaker_presets: speakerPresets }),
+    }),
+
+  // --- Voice: Ambient & Mix ---
+
+  listAmbientTracks: () =>
+    request<AmbientTrack[]>('/voice/ambient'),
+  mixVoiceWithAmbient: (voiceAudio: Blob, ambientTrackId: string, bgVolume: number, ducking: boolean) => {
+    const fd = new FormData();
+    fd.append('voice_audio', voiceAudio);
+    fd.append('ambient_track_id', ambientTrackId);
+    fd.append('bg_volume', String(bgVolume));
+    fd.append('ducking', String(ducking));
+    return requestBlob('/voice/mix', { method: 'POST', body: fd });
+  },
+
+  // --- Voice: Markup Synthesis ---
+
+  synthesizeMarkup: (data: FormData) =>
+    requestBlob('/voice/synthesize/markup', { method: 'POST', body: data }),
+
+  // --- Voice: HTTP Streaming Synthesis ---
+  // Returns raw Response for ReadableStream consumption — not via request() since it streams binary.
+
+  synthesizeStream: (data: FormData) =>
+    fetch(`${BASE}/voice/synthesize/stream`, { method: 'POST', body: data }),
+
+  // --- Music: Batch ---
+
+  generateMusicBatch: (configs: MusicConfig[]) =>
+    request<BatchResult>('/music/generate/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(configs.map(config => ({ config }))),
+    }),
+
+  // --- Music: Scheduled ---
+
+  scheduleMusicGeneration: (config: MusicConfig, scheduledFor: string) =>
+    request<ScheduledResult>(`/music/generate/scheduled?scheduled_for=${encodeURIComponent(scheduledFor)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config }),
+    }),
+
+  // --- Music: Waveform ---
+
+  getMusicWaveformUrl: (genId: string) =>
+    `${BASE}/music/generate/${genId}/waveform`,
+
+  // --- Image: Batch ---
+
+  generateImageBatch: (configs: ImageConfig[]) =>
+    request<BatchResult>('/image/generate/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(configs.map(config => ({ config }))),
+    }),
+
+  // --- Image: Scheduled ---
+
+  scheduleImageGeneration: (config: ImageConfig, scheduledFor: string) =>
+    request<ScheduledResult>(`/image/generate/scheduled?scheduled_for=${encodeURIComponent(scheduledFor)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config }),
+    }),
+
+  // --- Image: Preset Update ---
+
+  updateImagePreset: (id: string, data: { name?: string; config?: ImageConfig }) =>
+    request<{ status: string; preset: ImagePreset }>(`/image/presets/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    }),
+
+  // --- Services: Health ---
+
+  getServiceHealth: (serviceId: string) =>
+    request<{ status: string; healthy: boolean }>(`/services/${serviceId}/health`),
 };

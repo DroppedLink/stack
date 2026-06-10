@@ -362,3 +362,45 @@ export interface ConversationMessage {
   created_at: string;
 }
 
+// --- Voice Batch / Dialogue / Ambient ---
+
+export interface VoiceBatchJob {
+  id: string;
+  status: string;
+  total: number;
+  completed: number;
+  error: string | null;
+}
+
+export interface DialogueLine {
+  speaker: string;
+  text: string;
+}
+
+export interface DialoguePreview {
+  speakers: string[];
+  line_count: number;
+  lines: DialogueLine[];
+}
+
+export interface AmbientTrack {
+  id: string;
+  name: string;
+  category: string;
+  duration_seconds: number;
+}
+
+// --- Batch & Scheduled Results (shared by music and image) ---
+
+export interface BatchResult {
+  batch_id: string;
+  generations: { id: string; status: string }[];
+}
+
+export interface ScheduledResult {
+  id: string;
+  status: "scheduled";
+  scheduled_for: string;
+  delay_seconds: number;
+}
+

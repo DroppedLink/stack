@@ -10,7 +10,7 @@ import { CompareView } from './CompareView';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 
 type Tab = 'synthesize' | 'presets' | 'history' | 'tools';
-type ToolTab = 'stt' | 'batch' | 'dialogue' | 'compare' | 'dict';
+type ToolTab = 'stt' | 'batch' | 'dialogue' | 'compare' | 'dict' | 'markup';
 
 interface VoicePreset {
   id: string;
@@ -30,7 +30,7 @@ export function VoiceStudio({ sttRunning, ttsRunning, applyTemplate, onTemplateA
   const [presets, setPresets] = useState<VoicePreset[]>([]);
 
   useEffect(() => {
-    fetch('/api/v1/voice/presets').then(r => r.json()).then((data: VoicePreset[]) => setPresets(data)).catch(() => {});
+    api.listVoicePresets().then((data) => setPresets(data as VoicePreset[])).catch(() => {});
   }, []);
 
   const { addToast } = useToast();
@@ -39,7 +39,7 @@ export function VoiceStudio({ sttRunning, ttsRunning, applyTemplate, onTemplateA
     if (applyTemplate?.category === 'voice' && applyTemplate.config) {
       const cfg = applyTemplate.config as { tab?: string };
       if (cfg.tab) {
-        const toolTabs = ['stt', 'batch', 'dialogue', 'compare', 'dict'];
+        const toolTabs = ['stt', 'batch', 'dialogue', 'compare', 'dict', 'markup'];
         if (toolTabs.includes(cfg.tab)) {
           setTab('tools');
           setToolTab(cfg.tab as ToolTab);
@@ -61,7 +61,7 @@ export function VoiceStudio({ sttRunning, ttsRunning, applyTemplate, onTemplateA
   }
 
   const refreshPresets = useCallback(() => {
-    fetch('/api/v1/voice/presets').then(r => r.json()).then((data: VoicePreset[]) => setPresets(data)).catch(() => {});
+    api.listVoicePresets().then((data) => setPresets(data as VoicePreset[])).catch(() => {});
   }, []);
 
   const mainTabs: { id: Tab; label: string }[] = [
@@ -135,6 +135,7 @@ function ToolsTab({ activeTool, onToolChange, sttRunning, ttsRunning, presets }:
     { id: 'dialogue', label: 'Dialogue Editor', desc: 'Multi-speaker conversations' },
     { id: 'compare', label: 'A/B Compare', desc: 'Compare different voices' },
     { id: 'dict', label: 'Pronunciation', desc: 'Custom pronunciation dictionary' },
+    { id: 'markup', label: 'Markup Synthesis', desc: 'SSML-like control tags for emphasis and pacing' },
   ];
 
   return (
@@ -161,6 +162,7 @@ function ToolsTab({ activeTool, onToolChange, sttRunning, ttsRunning, presets }:
          activeTool === 'batch' ? <BatchGeneration ttsRunning={ttsRunning} presets={presets} /> :
          activeTool === 'dialogue' ? <DialogueEditor ttsRunning={ttsRunning} presets={presets} /> :
          activeTool === 'compare' ? <CompareView ttsRunning={ttsRunning} presets={presets} /> :
+         activeTool === 'markup' ? <MarkupTab running={ttsRunning} presets={presets} /> :
          <PronunciationDict />}
       </div>
     </div>
@@ -204,13 +206,13 @@ function PresetsTab({ presets, onPresetsChange, ttsRunning: _ttsRunning }: { pre
     if (!editName.trim()) { setEditingId(null); return; }
     const form = new FormData();
     form.append('name', editName.trim());
-    await fetch(`/api/v1/voice/presets/${id}`, { method: 'PATCH', body: form });
+    await api.updateVoicePreset(id, form);
     setEditingId(null);
     onPresetsChange();
   };
 
   const deletePreset = async (id: string) => {
-    await fetch(`/api/v1/voice/presets/${id}`, { method: 'DELETE' });
+    await api.deleteVoicePreset(id);
     setDeleteConfirm(null);
     onPresetsChange();
   };
@@ -224,7 +226,7 @@ function PresetsTab({ presets, onPresetsChange, ttsRunning: _ttsRunning }: { pre
     form.append('accent', '');
     form.append('ref_text', refText);
     form.append('audio', refAudioFile, refAudioFile.name);
-    await fetch('/api/v1/voice/presets', { method: 'POST', body: form });
+    await api.createVoicePreset(form);
     setShowSaveDialog(false);
     setSaveName('');
     onPresetsChange();
@@ -418,7 +420,7 @@ function SynthesizeTab({ running, presets, onPresetsChange: _onPresetsChange }: 
   };
 
   useEffect(() => {
-    fetch('/api/v1/voice/ambient').then(r => r.json()).then(setAmbientTracks).catch(() => {});
+    api.listAmbientTracks().then(setAmbientTracks).catch(() => {});
   }, []);
 
   const mixWithAmbient = async () => {
@@ -427,18 +429,11 @@ function SynthesizeTab({ running, presets, onPresetsChange: _onPresetsChange }: 
     try {
       const voiceResp = await fetch(audioUrl);
       const voiceBlob = await voiceResp.blob();
-      const fd = new FormData();
-      fd.append('voice_audio', voiceBlob, 'voice.wav');
-      fd.append('ambient_track_id', selectedAmbient);
-      fd.append('bg_volume', String(bgVolume));
-      fd.append('ducking', String(ducking));
-      const resp = await fetch('/api/v1/voice/mix', { method: 'POST', body: fd });
-      if (!resp.ok) throw new Error('Mix failed');
-      const blob = await resp.blob();
+      const { blob } = await api.mixVoiceWithAmbient(voiceBlob, selectedAmbient, bgVolume, ducking);
       if (mixedUrl) URL.revokeObjectURL(mixedUrl);
       setMixedUrl(createTrackedUrl(blob));
     } catch (e: any) {
-      setError(e.message);
+      setError(e?.detail || e.message || 'Mix failed');
     } finally {
       setMixing(false);
     }
@@ -510,6 +505,46 @@ function SynthesizeTab({ running, presets, onPresetsChange: _onPresetsChange }: 
     }
   };
 
+  const synthesizeHTTPStream = async () => {
+    if (!text.trim()) return;
+    setSynthesizing(true);
+    setError('');
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    setAudioUrl(null);
+    try {
+      const data = new FormData();
+      data.append('text', text);
+      data.append('ref_text', refText);
+      data.append('speed', String(speed));
+      data.append('cfg_strength', String(cfgStrength));
+      data.append('nfe_step', String(nfeStep));
+      data.append('sway_sampling_coef', String(swayCoef));
+      data.append('remove_silence', String(removeSilence));
+      data.append('seed', seed);
+      data.append('cross_fade_duration', String(crossFade));
+      if (selectedPreset) data.append('preset_id', selectedPreset);
+      if (refAudioFile) data.append('ref_audio', refAudioFile, refAudioFile.name);
+
+      const resp = await api.synthesizeStream(data);
+      if (!resp.ok) throw new Error('HTTP streaming failed');
+      const reader = resp.body?.getReader();
+      if (!reader) throw new Error('No readable stream');
+
+      const chunks: BlobPart[] = [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+      const blob = new Blob(chunks, { type: 'audio/wav' });
+      setAudioUrl(createTrackedUrl(blob));
+    } catch (e: any) {
+      setError(e?.detail || e.message || 'HTTP streaming failed');
+    } finally {
+      setSynthesizing(false);
+    }
+  };
+
   const selectPreset = async (preset: VoicePreset) => {
     if (selectedPreset === preset.id) {
       setSelectedPreset(null);
@@ -524,14 +559,11 @@ function SynthesizeTab({ running, presets, onPresetsChange: _onPresetsChange }: 
     setRefText(preset.ref_text);
     setRefAudioName(preset.name);
     try {
-      const resp = await fetch(`/api/v1/voice/presets/${preset.id}/audio`);
-      if (resp.ok) {
-        const blob = await resp.blob();
-        const file = new File([blob], preset.file, { type: 'audio/wav' });
-        setRefAudioFile(file);
-        if (refAudioUrl) URL.revokeObjectURL(refAudioUrl);
-        setRefAudioUrl(createTrackedUrl(blob));
-      }
+      const { blob } = await api.getVoicePresetAudio(preset.id);
+      const file = new File([blob], preset.file, { type: 'audio/wav' });
+      setRefAudioFile(file);
+      if (refAudioUrl) URL.revokeObjectURL(refAudioUrl);
+      setRefAudioUrl(createTrackedUrl(blob));
     } catch { /* ignore */ }
   };
 
@@ -601,11 +633,9 @@ function SynthesizeTab({ running, presets, onPresetsChange: _onPresetsChange }: 
       data.append('seed', seed);
       data.append('cross_fade_duration', String(crossFade));
       if (refAudioFile) data.append('ref_audio', refAudioFile, refAudioFile.name);
-      const resp = await fetch('/api/v1/voice/synthesize', { method: 'POST', body: data });
-      if (!resp.ok) { const err = await resp.json().catch(() => ({ detail: 'Synthesis failed' })); throw new Error(err.detail || 'Synthesis failed'); }
-      const blob = await resp.blob();
+      const { blob } = await api.synthesize(data);
       setAudioUrl(createTrackedUrl(blob));
-    } catch (e: any) { setError(e.message || 'Synthesis failed'); } finally { setSynthesizing(false); }
+    } catch (e: any) { setError(e?.detail || e.message || 'Synthesis failed'); } finally { setSynthesizing(false); }
   };
 
   useEffect(() => {
@@ -707,8 +737,11 @@ function SynthesizeTab({ running, presets, onPresetsChange: _onPresetsChange }: 
             <button onClick={synthesize} disabled={synthesizing || !text.trim()} className="rounded-lg bg-blue-600 px-5 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors">
               {synthesizing ? 'Synthesizing...' : 'Generate'}
             </button>
-            <button onClick={synthesizeStream} disabled={streaming || !text.trim()} className="rounded-lg bg-cyan-600 px-4 py-2 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-50 transition-colors">
+            <button onClick={synthesizeStream} disabled={streaming || !text.trim()} className="rounded-lg bg-cyan-600 px-4 py-2 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-50 transition-colors" title="WebSocket streaming (incremental)">
               {streaming ? streamProgress || 'Streaming...' : 'Stream'}
+            </button>
+            <button onClick={synthesizeHTTPStream} disabled={synthesizing || !text.trim()} className="rounded-lg border border-cyan-600 px-3 py-2 text-xs font-medium text-cyan-400 hover:bg-cyan-600/10 disabled:opacity-50 transition-colors" title="HTTP streaming (accumulates then plays)">
+              HTTP
             </button>
           </div>
         </div>
@@ -812,6 +845,109 @@ function SynthesizeTab({ running, presets, onPresetsChange: _onPresetsChange }: 
   );
 }
 
+function MarkupTab({ running, presets }: { running: boolean; presets: VoicePreset[] }) {
+  const [text, setText] = useState('');
+  const [presetId, setPresetId] = useState('');
+  const [generating, setGenerating] = useState(false);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const audioUrlsRef = useRef<string[]>([]);
+
+  const createTrackedUrl = (blob: Blob): string => {
+    const url = URL.createObjectURL(blob);
+    audioUrlsRef.current.push(url);
+    return url;
+  };
+
+  useEffect(() => {
+    return () => { audioUrlsRef.current.forEach(url => URL.revokeObjectURL(url)); };
+  }, []);
+
+  const generate = async () => {
+    if (!text.trim() || !running) return;
+    setGenerating(true);
+    setError('');
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    setAudioUrl(null);
+    try {
+      const fd = new FormData();
+      fd.append('text', text);
+      if (presetId) fd.append('preset_id', presetId);
+      const { blob } = await api.synthesizeMarkup(fd);
+      setAudioUrl(createTrackedUrl(blob));
+    } catch (e: any) {
+      setError(e?.detail || e.message || 'Markup synthesis failed');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const insertTag = (tag: string) => {
+    setText(t => `${t}${tag} `);
+  };
+
+  if (!running) {
+    return <div className="flex flex-1 items-center justify-center text-gray-500 text-sm">Start F5-TTS to use markup synthesis.</div>;
+  }
+
+  return (
+    <div className="flex-1 flex flex-col gap-3">
+      <h3 className="text-xs font-medium text-gray-400 uppercase tracking-wide">Markup Synthesis</h3>
+      <p className="text-[10px] text-gray-600">Use control tags to adjust pacing, emphasis, and timing in your text.</p>
+
+      {/* Preset selector */}
+      {presets.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 items-center">
+          <span className="text-[10px] text-gray-500">Voice:</span>
+          <button onClick={() => setPresetId('')} className={`rounded border px-2 py-0.5 text-[10px] transition-colors ${!presetId ? 'border-gray-500 bg-gray-700 text-gray-200' : 'border-gray-700 bg-gray-800 text-gray-500 hover:border-gray-600'}`}>
+            Default
+          </button>
+          {presets.map(p => (
+            <button key={p.id} onClick={() => setPresetId(p.id)} className={`rounded border px-2 py-0.5 text-[10px] transition-colors ${presetId === p.id ? 'border-blue-500 bg-blue-500/10 text-blue-300' : 'border-gray-700 bg-gray-800 text-gray-500 hover:border-gray-600'}`}>
+              {p.name}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Markup editor */}
+      <textarea
+        value={text}
+        onChange={e => setText(e.target.value)}
+        placeholder={"Hello! <pause 0.5s> Welcome to the demo.\n<speed 0.8>This part is spoken more slowly.</speed>\n<emphasis>This is important!</emphasis>"}
+        rows={8}
+        className="w-full rounded-lg border border-gray-700 bg-gray-900 px-3 py-2 text-xs font-mono placeholder-gray-600 focus:border-indigo-500 focus:outline-none resize-none flex-1"
+      />
+
+      {/* Quick-insert tags */}
+      <div className="flex items-center gap-1.5 flex-wrap">
+        <span className="text-[10px] text-gray-500">Insert:</span>
+        <button onClick={() => insertTag('<pause 0.5s>')} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-0.5 text-[10px] text-gray-500 hover:text-gray-300 hover:border-gray-600">&lt;pause&gt;</button>
+        <button onClick={() => insertTag('<speed 0.8>...</speed>')} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-0.5 text-[10px] text-gray-500 hover:text-gray-300 hover:border-gray-600">&lt;speed&gt;</button>
+        <button onClick={() => insertTag('<emphasis>...</emphasis>')} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-0.5 text-[10px] text-gray-500 hover:text-gray-300 hover:border-gray-600">&lt;emphasis&gt;</button>
+        <button onClick={() => insertTag('<silence 1s>')} className="rounded-md border border-gray-700 bg-gray-800 px-2 py-0.5 text-[10px] text-gray-500 hover:text-gray-300 hover:border-gray-600">&lt;silence&gt;</button>
+      </div>
+
+      {/* Controls */}
+      <div className="flex items-center gap-3">
+        <button onClick={generate} disabled={generating || !text.trim()} className="rounded bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50">
+          {generating ? 'Synthesizing...' : 'Synthesize with Markup'}
+        </button>
+      </div>
+
+      {error && <div className="rounded border border-red-500/30 bg-red-500/5 p-2 text-xs text-red-400">{error}</div>}
+
+      {/* Output */}
+      {audioUrl && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 flex items-center gap-3">
+          <audio src={audioUrl} controls className="flex-1 h-8" />
+          <a href={audioUrl} download="markup_speech.wav" className="rounded px-2 py-1 text-xs bg-gray-800 border border-gray-700 hover:border-gray-600">Save</a>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function STTTab({ running }: { running: boolean }) {
   const [transcribing, setTranscribing] = useState(false);
   const [result, setResult] = useState<{ text: string; language: string; duration: number } | null>(null);
@@ -875,10 +1011,9 @@ function STTTab({ running }: { running: boolean }) {
       const file = new File([blob], 'audio.webm', { type: blob.type || 'audio/webm' });
       const data = new FormData();
       data.append('file', file);
-      const resp2 = await fetch('/api/v1/voice/transcribe', { method: 'POST', body: data });
-      if (!resp2.ok) { const err = await resp2.json().catch(() => ({ detail: 'Transcription failed' })); throw new Error(err.detail || 'Transcription failed'); }
-      setResult(await resp2.json());
-    } catch (e: any) { setError(e.message || 'Transcription failed'); } finally { setTranscribing(false); }
+      const result = await api.transcribe(data);
+      setResult(result as any);
+    } catch (e: any) { setError(e?.detail || e.message || 'Transcription failed'); } finally { setTranscribing(false); }
   };
 
   useEffect(() => {

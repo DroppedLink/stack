@@ -14,6 +14,8 @@ interface Props {
   onConfigUpdated: (config: MusicConfigCard['config']) => void;
 }
 
+// NOTE: This uses raw fetch() for SSE streaming with custom CONFIG_REGEX parsing.
+// The api.ts request() wrapper doesn't support streaming responses, so this is intentional.
 const MUSIC_CHAT_URL = '/api/v1/music/chat';
 const CONFIG_REGEX = /<<CONFIG>>\n([\s\S]*?)\n<<END>>/;
 

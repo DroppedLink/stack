@@ -1,31 +1,18 @@
 import { useState } from 'react';
-import type { VoicePreset } from '../types';
-
-interface DialogueLine {
-  speaker: string;
-  text: string;
-}
+import type { VoicePreset, DialoguePreview } from '../types';
+import { api } from '../api';
 
 export function DialogueEditor({ ttsRunning, presets }: { ttsRunning: boolean; presets: VoicePreset[] }) {
   const [script, setScript] = useState('');
   const [speakerMap, setSpeakerMap] = useState<Record<string, string>>({});
-  const [preview, setPreview] = useState<{ speakers: string[]; line_count: number; lines: DialogueLine[] } | null>(null);
+  const [preview, setPreview] = useState<DialoguePreview | null>(null);
   const [generating, setGenerating] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [error, setError] = useState('');
 
   const analyzeScript = async () => {
     try {
-      const resp = await fetch('/api/v1/voice/dialogue/preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ script, speaker_presets: speakerMap }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ detail: 'Failed' }));
-        throw new Error(err.detail || 'Failed');
-      }
-      const data = await resp.json();
+      const data = await api.previewDialogue(script, speakerMap);
       setPreview(data);
       // Initialize speaker map with empty presets
       const newMap: Record<string, string> = {};
@@ -34,7 +21,7 @@ export function DialogueEditor({ ttsRunning, presets }: { ttsRunning: boolean; p
       }
       setSpeakerMap(newMap);
     } catch (e: any) {
-      setError(e.message);
+      setError(e?.detail || e.message || 'Failed');
     }
   };
 
@@ -45,22 +32,10 @@ export function DialogueEditor({ ttsRunning, presets }: { ttsRunning: boolean; p
     if (audioUrl) URL.revokeObjectURL(audioUrl);
     setAudioUrl(null);
     try {
-      const resp = await fetch('/api/v1/voice/dialogue', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          script,
-          speaker_presets: speakerMap,
-        }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ detail: 'Failed' }));
-        throw new Error(err.detail || 'Failed');
-      }
-      const blob = await resp.blob();
+      const { blob } = await api.synthesizeDialogue(script, speakerMap);
       setAudioUrl(URL.createObjectURL(blob));
     } catch (e: any) {
-      setError(e.message);
+      setError(e?.detail || e.message || 'Failed');
     } finally {
       setGenerating(false);
     }

@@ -7,6 +7,10 @@ interface Props {
   generating: boolean;
   generation: ImageGeneration | null;
   onGenerate: (config: ImageConfig) => void;
+  onBatchGenerate?: (configs: ImageConfig[]) => void;
+  onSchedule?: (config: ImageConfig, scheduledFor: string) => void;
+  initialConfig?: ImageConfig | null;
+  onConfigConsumed?: () => void;
 }
 
 const DIMENSION_PRESETS = [
@@ -31,17 +35,29 @@ const DEFAULT_CONFIG: ImageConfig = {
   scheduler: '',
 };
 
-export function ImageConfigCard({ generating, generation, onGenerate }: Props) {
+export function ImageConfigCard({ generating, generation, onGenerate, onBatchGenerate, onSchedule, initialConfig, onConfigConsumed }: Props) {
   const [config, setConfig] = useState<ImageConfig>({ ...DEFAULT_CONFIG });
   const [loras, setLoras] = useState<LoRAModel[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showNegative, setShowNegative] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchPrompts, setBatchPrompts] = useState<string[]>([]);
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [scheduledFor, setScheduledFor] = useState('');
   const { addToast } = useToast();
 
   useEffect(() => {
     api.listImageLoras().then(setLoras).catch(() => {});
   }, []);
+
+  // Load config from preset selection
+  useEffect(() => {
+    if (initialConfig) {
+      setConfig(initialConfig);
+      onConfigConsumed?.();
+    }
+  }, [initialConfig]);
 
   // Reset config when generation completes
   useEffect(() => {
@@ -279,25 +295,121 @@ export function ImageConfigCard({ generating, generation, onGenerate }: Props) {
         </div>
       )}
 
+      {/* Batch mode toggle */}
+      {onBatchGenerate && (
+        <div className="space-y-2">
+          <label className="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={batchMode}
+              onChange={(e) => { setBatchMode(e.target.checked); if (!e.target.checked) setBatchPrompts([]); }}
+              className="accent-violet-500"
+            />
+            Batch mode — generate multiple prompts with same settings
+          </label>
+          {batchMode && (
+            <div className="space-y-1.5 rounded border border-gray-200 dark:border-gray-700 p-2">
+              {batchPrompts.map((prompt, idx) => (
+                <div key={idx} className="flex items-center gap-1.5">
+                  <span className="text-[10px] text-gray-400 w-4">{idx + 2}.</span>
+                  <input
+                    type="text"
+                    value={prompt}
+                    onChange={(e) => setBatchPrompts(batchPrompts.map((p, i) => i === idx ? e.target.value : p))}
+                    placeholder={`Additional prompt ${idx + 1}...`}
+                    className={inputCls}
+                  />
+                  <button onClick={() => setBatchPrompts(batchPrompts.filter((_, i) => i !== idx))} className="text-gray-400 hover:text-red-500 text-xs">✕</button>
+                </div>
+              ))}
+              <button
+                onClick={() => setBatchPrompts([...batchPrompts, ''])}
+                disabled={batchPrompts.length >= 9}
+                className="text-[10px] text-violet-500 hover:text-violet-400 disabled:opacity-30"
+              >
+                + Add prompt ({batchPrompts.length + 1}/10 total)
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Generate button */}
       <div className="flex items-center gap-2 pt-1">
-        <button
-          onClick={handleGenerate}
-          disabled={generating || !config.prompt.trim()}
-          className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          {generating ? (
-            <span className="flex items-center gap-2">
-              <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent" />
-              Generating...
-            </span>
-          ) : (
-            'Generate'
-          )}
-        </button>
+        {batchMode && onBatchGenerate ? (
+          <button
+            onClick={() => {
+              const allPrompts = [config.prompt, ...batchPrompts].filter(p => p.trim());
+              const configs = allPrompts.map(prompt => ({ ...config, prompt }));
+              onBatchGenerate(configs);
+            }}
+            disabled={generating || !config.prompt.trim()}
+            className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {generating ? (
+              <span className="flex items-center gap-2">
+                <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                Generating...
+              </span>
+            ) : (
+              `Generate ${1 + batchPrompts.filter(p => p.trim()).length} Images`
+            )}
+          </button>
+        ) : (
+          <button
+            onClick={handleGenerate}
+            disabled={generating || !config.prompt.trim()}
+            className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {generating ? (
+              <span className="flex items-center gap-2">
+                <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                Generating...
+              </span>
+            ) : (
+              'Generate'
+            )}
+          </button>
+        )}
         <span className="text-[10px] text-gray-400 dark:text-gray-500">
           {config.width}x{config.height} &middot; {config.num_inference_steps} steps &middot; {config.num_images} image{config.num_images > 1 ? 's' : ''}
         </span>
+        {/* Schedule button */}
+        {onSchedule && !batchMode && (
+          <div className="relative">
+            <button
+              onClick={() => setShowSchedule(!showSchedule)}
+              className="rounded-lg border border-gray-200 dark:border-gray-700 px-2 py-1.5 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+              title="Schedule for later"
+            >
+              🕐
+            </button>
+            {showSchedule && (
+              <div className="absolute left-0 top-full mt-1 z-10 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-3 shadow-lg w-56">
+                <label className="text-xs text-gray-500 dark:text-gray-400 block mb-1.5">Schedule generation for:</label>
+                <input
+                  type="datetime-local"
+                  value={scheduledFor}
+                  onChange={(e) => setScheduledFor(e.target.value)}
+                  className="w-full rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-2 py-1.5 text-xs text-gray-900 dark:text-gray-300 focus:border-violet-500 focus:outline-none"
+                />
+                <button
+                  onClick={() => {
+                    if (scheduledFor) {
+                      onSchedule(config, new Date(scheduledFor).toISOString());
+                      setShowSchedule(false);
+                      setScheduledFor('');
+                    }
+                  }}
+                  disabled={!scheduledFor}
+                  className="mt-2 w-full rounded bg-violet-600 px-2 py-1.5 text-xs text-white hover:bg-violet-500 disabled:opacity-50 transition-colors"
+                >
+                  Schedule
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Generated images grid */}

@@ -170,6 +170,68 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode, applyTempla
     }
   }
 
+  async function handleSchedule(id: string, scheduledFor: string) {
+    const card = cards.find((c) => c.id === id);
+    if (!card) return;
+    try {
+      const result = await api.scheduleMusicGeneration(card.config, scheduledFor);
+      addToast(`Scheduled for ${new Date(result.scheduled_for).toLocaleString()}`, 'success');
+    } catch (e: any) {
+      addToast(e?.detail || 'Failed to schedule generation', 'error');
+    }
+  }
+
+  async function handleBatchGenerate() {
+    const generatingCards = cards.filter((c) => !c.generating);
+    if (generatingCards.length < 2) return;
+
+    try {
+      const result = await api.generateMusicBatch(generatingCards.map((c) => c.config));
+      if (result.generations.length === 0) {
+        addToast('Batch generation returned no results', 'error');
+        return;
+      }
+
+      // Assign generation IDs to cards and start polling
+      result.generations.forEach((gen, idx) => {
+        const card = generatingCards[idx];
+        if (!card || !gen.id) return;
+        const cardId = card.id;
+        const genId = gen.id;
+
+        setCards((prev) => prev.map((c) => c.id === cardId ? { ...c, generating: true, generationId: genId } : c));
+
+        let pollAttempts = 0;
+        const MAX_POLL_ATTEMPTS = 60;
+        const poll = async () => {
+          pollAttempts++;
+          if (pollAttempts > MAX_POLL_ATTEMPTS) {
+            setCards((prev) => prev.map((c) => c.id === cardId ? { ...c, generating: false, error: 'Generation timed out.' } : c));
+            return;
+          }
+          try {
+            const status = await api.getMusicGeneration(genId);
+            if (status.status === 'completed' || status.status === 'failed') {
+              const errMsg = status.status === 'failed' ? 'Generation failed.' : undefined;
+              setCards((prev) => prev.map((c) => c.id === cardId ? { ...c, generating: false, error: errMsg } : c));
+              return;
+            }
+            const tid = setTimeout(poll, 3000);
+            timeoutsRef.current.push(tid);
+          } catch {
+            setCards((prev) => prev.map((c) => c.id === cardId ? { ...c, generating: false, error: 'Status check failed.' } : c));
+          }
+        };
+        const initialTid = setTimeout(poll, 2000);
+        timeoutsRef.current.push(initialTid);
+      });
+
+      addToast(`Batch: ${result.generations.length} generations started`, 'info');
+    } catch (e: any) {
+      addToast(e?.detail || 'Batch generation failed', 'error');
+    }
+  }
+
   async function handleSaveAsTemplate() {
     const name = window.prompt('Template name:');
     if (!name?.trim()) return;
@@ -192,6 +254,8 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode, applyTempla
         onStartAceStep={() => onStart('ace-step')}
         showLibrary={showLibrary}
         onToggleLibrary={() => setShowLibrary(!showLibrary)}
+        cardCount={cards.length}
+        onBatchGenerate={handleBatchGenerate}
       />
       {error && (
         <div className="flex items-center justify-between border-b border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/30 px-4 py-2">
@@ -239,6 +303,7 @@ export function MusicWizard({ aceStepRunning, onStart, onManualMode, applyTempla
             onDelete={handleDelete}
             onClone={handleClone}
             onGenerate={handleGenerate}
+            onSchedule={handleSchedule}
             onSendToLLM={handleSendToLLM}
             onSavePreset={handleSavePreset}
           />

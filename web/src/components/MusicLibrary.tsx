@@ -188,7 +188,7 @@ export function MusicLibrary() {
                       <source src={`/api/v1/music/generate/${gen.id}/audio`} type="audio/mpeg" />
                     </audio>
                     <img
-                      src={`/api/v1/music/generate/${gen.id}/waveform`}
+                      src={api.getMusicWaveformUrl(gen.id)}
                       alt="Waveform"
                       className="h-10 w-full rounded"
                       onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}

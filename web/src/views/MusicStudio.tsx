@@ -39,12 +39,9 @@ export function MusicStudio({ aceStepRunning }: Props) {
 
   async function handleRetryInit() {
     try {
-      const resp = await fetch('/api/v1/services/ace-step/health');
-      if (resp.ok) {
-        const endpoint = (await resp.json()).gradio_port;
-        if (endpoint) {
-          await fetch(`/api/v1/proxy/ace-step/init`, { method: 'POST' }).catch(() => {});
-        }
+      const resp = await api.getServiceHealth('ace-step');
+      if (resp && (resp as any).gradio_port) {
+        await fetch(`/api/v1/proxy/ace-step/init`, { method: 'POST' }).catch(() => {});
       }
     } catch {
       // ignore

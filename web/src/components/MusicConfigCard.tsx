@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import type { MusicConfigCard, LoRAModel } from '../types';
+import { api } from '../api';
 
 interface Props {
   card: MusicConfigCard;
@@ -9,11 +10,12 @@ interface Props {
   onDelete: () => void;
   onClone: () => void;
   onGenerate: () => void;
+  onSchedule?: (scheduledFor: string) => void;
   onSendToLLM: () => void;
   onSavePreset: (name: string) => void;
 }
 
-export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onClone, onGenerate, onSendToLLM, onSavePreset }: Props) {
+export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onClone, onGenerate, onSchedule, onSendToLLM, onSavePreset }: Props) {
   const [editing, setEditing] = useState(false);
   const [editConfig, setEditConfig] = useState(card.config);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -21,6 +23,8 @@ export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onC
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetName, setPresetName] = useState('');
   const [audioError, setAudioError] = useState<string | null>(null);
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [scheduledFor, setScheduledFor] = useState('');
   // Track which number fields are currently empty (user cleared them)
   const [emptyFields, setEmptyFields] = useState<Set<string>>(new Set());
   const [outputFormat, setOutputFormat] = useState<'mp3' | 'wav' | 'ogg' | 'flac'>(
@@ -256,7 +260,7 @@ export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onC
                   <source src={`/api/v1/music/generate/${card.generationId}/audio?output_format=${outputFormat}`} type={outputFormat === 'wav' ? 'audio/wav' : outputFormat === 'ogg' ? 'audio/ogg' : outputFormat === 'flac' ? 'audio/flac' : 'audio/mpeg'} />
                 </audio>
                 <img
-                  src={`/api/v1/music/generate/${card.generationId}/waveform`}
+                  src={api.getMusicWaveformUrl(card.generationId!)}
                   alt="Waveform"
                   className="mt-1 h-10 w-full max-w-[200px] rounded"
                   onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
@@ -270,6 +274,41 @@ export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onC
             >
               Generate
             </button>
+            {onSchedule && (
+              <div className="relative">
+                <button
+                  onClick={(e) => { e.stopPropagation(); setShowSchedule(!showSchedule); }}
+                  className="rounded bg-violet-600 px-1.5 py-1 text-xs text-white hover:bg-violet-500 border-l border-violet-500"
+                  title="Schedule for later"
+                >
+                  ▾
+                </button>
+                {showSchedule && (
+                  <div className="absolute left-0 top-full mt-1 z-10 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-2 shadow-lg" onClick={(e) => e.stopPropagation()}>
+                    <label className="text-[10px] text-gray-500 dark:text-gray-400 block mb-1">Schedule for:</label>
+                    <input
+                      type="datetime-local"
+                      value={scheduledFor}
+                      onChange={(e) => setScheduledFor(e.target.value)}
+                      className="w-full rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-2 py-1 text-xs text-gray-900 dark:text-gray-300 focus:border-violet-500 focus:outline-none"
+                    />
+                    <button
+                      onClick={() => {
+                        if (scheduledFor) {
+                          onSchedule(new Date(scheduledFor).toISOString());
+                          setShowSchedule(false);
+                          setScheduledFor('');
+                        }
+                      }}
+                      disabled={!scheduledFor}
+                      className="mt-1.5 w-full rounded bg-violet-600 px-2 py-1 text-xs text-white hover:bg-violet-500 disabled:opacity-50"
+                    >
+                      Schedule
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             <button onClick={(e) => { e.stopPropagation(); setEditing(!editing); if (!editing) setEditConfig(card.config); }} className="rounded px-2 py-1 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
               {editing ? 'View' : 'Edit'}
             </button>

@@ -14,9 +14,12 @@ interface Props {
   onStartAceStep: () => void;
   showLibrary: boolean;
   onToggleLibrary: () => void;
+  cardCount?: number;
+  onBatchGenerate?: () => void;
+  batchGenerating?: boolean;
 }
 
-export function MusicToolbar({ language, onLanguageChange, onLoadPreset, onManualMode, aceStepRunning, onStartAceStep, showLibrary, onToggleLibrary }: Props) {
+export function MusicToolbar({ language, onLanguageChange, onLoadPreset, onManualMode, aceStepRunning, onStartAceStep, showLibrary, onToggleLibrary, cardCount = 0, onBatchGenerate, batchGenerating = false }: Props) {
   const [presets, setPresets] = useState<MusicPreset[]>([]);
   const [showPresets, setShowPresets] = useState(false);
   const { addToast } = useToast();
@@ -83,6 +86,16 @@ export function MusicToolbar({ language, onLanguageChange, onLoadPreset, onManua
             </button>
           )}
         </div>
+
+        {cardCount >= 2 && onBatchGenerate && (
+          <button
+            onClick={onBatchGenerate}
+            disabled={batchGenerating || !aceStepRunning}
+            className="rounded bg-violet-600 px-3 py-1 text-xs text-white hover:bg-violet-500 disabled:opacity-50 transition-colors"
+          >
+            {batchGenerating ? 'Starting...' : `Batch (${cardCount})`}
+          </button>
+        )}
 
         <button
           onClick={onManualMode}

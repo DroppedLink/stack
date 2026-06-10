@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { VoicePreset } from '../types';
+import { api } from '../api';
 
 export function CompareView({ ttsRunning, presets }: { ttsRunning: boolean; presets: VoicePreset[] }) {
   const [text, setText] = useState('The quick brown fox jumps over the lazy dog.');
@@ -28,16 +29,14 @@ export function CompareView({ ttsRunning, presets }: { ttsRunning: boolean; pres
     setShuffled(order);
 
     try {
-      const [respA, respB] = await Promise.all([
-        fetch(`/api/v1/voice/compare/${presetA}`, { method: 'POST', body: (() => { const f = new FormData(); f.append('text', text); return f; })() }),
-        fetch(`/api/v1/voice/compare/${presetB}`, { method: 'POST', body: (() => { const f = new FormData(); f.append('text', text); return f; })() }),
+      const [resultA, resultB] = await Promise.all([
+        api.compareVoice(presetA, text),
+        api.compareVoice(presetB, text),
       ]);
-      if (!respA.ok || !respB.ok) throw new Error('Generation failed');
-      const [blobA, blobB] = await Promise.all([respA.blob(), respB.blob()]);
-      setAudioA(URL.createObjectURL(blobA));
-      setAudioB(URL.createObjectURL(blobB));
+      setAudioA(URL.createObjectURL(resultA.blob));
+      setAudioB(URL.createObjectURL(resultB.blob));
     } catch (e: any) {
-      setError(e.message || 'Generation failed');
+      setError(e?.detail || e.message || 'Generation failed');
     } finally {
       setGenerating(false);
     }
