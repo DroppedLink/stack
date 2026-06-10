@@ -8,10 +8,12 @@ import type { ImageConfig, ImageGeneration, ImagePreset } from '../types';
 type Tab = 'generate' | 'gallery' | 'presets';
 
 interface Props {
-  fluxDevRunning: boolean;
+  imageModelRunning: boolean;
+  imageModelId: string;
+  onStart: (id: string) => void;
 }
 
-export function ImageStudio({ fluxDevRunning }: Props) {
+export function ImageStudio({ imageModelRunning, imageModelId, onStart }: Props) {
   const [tab, setTab] = useState<Tab>('generate');
   const [starting, setStarting] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -50,9 +52,20 @@ export function ImageStudio({ fluxDevRunning }: Props) {
   async function handleStart() {
     setStarting(true);
     try {
-      await api.startModel('flux-dev');
+      if (imageModelId) {
+        onStart(imageModelId);
+      } else {
+        // Fallback: find any available image model
+        const models = await api.listModels();
+        const img = models.find((m) => m.type === 'image_gen');
+        if (img) {
+          onStart(img.id);
+        } else {
+          addToast('No image model found', 'error');
+        }
+      }
     } catch (e: any) {
-      addToast(e?.detail?.message || 'Failed to start Flux Dev', 'error');
+      addToast(e?.detail?.message || 'Failed to start image model', 'error');
     }
     setStarting(false);
   }
@@ -104,21 +117,21 @@ export function ImageStudio({ fluxDevRunning }: Props) {
     setTab('generate');
   }
 
-  if (!fluxDevRunning) {
+  if (!imageModelRunning) {
     return (
       <div className="flex flex-col items-center justify-center gap-6 py-20">
         <div className="text-6xl">🎨</div>
         <h2 className="text-xl font-semibold">Image Generation</h2>
         <p className="max-w-md text-center text-sm text-gray-400">
-          Generate images from text prompts using Flux Dev (FP8). Supports LoRA style models, multiple output formats, batch and scheduled generation.
-          Requires ~16GB VRAM.
+          Generate images from text prompts with LoRA style support, batch and scheduled generation.
+          Start an image model to begin.
         </p>
         <button
           onClick={handleStart}
           disabled={starting}
           className="rounded-lg bg-pink-600 px-6 py-2.5 text-sm font-medium text-white transition-colors hover:bg-pink-500 disabled:opacity-50"
         >
-          {starting ? 'Starting...' : 'Start Flux Dev'}
+          {starting ? 'Starting...' : imageModelId ? 'Start Image Model' : 'Find Image Model'}
         </button>
       </div>
     );
@@ -152,7 +165,7 @@ export function ImageStudio({ fluxDevRunning }: Props) {
         </div>
         <div className="flex items-center gap-2">
           <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
-          <span className="text-xs text-gray-500 dark:text-gray-400">Flux Dev running</span>
+          <span className="text-xs text-gray-500 dark:text-gray-400">Image model running</span>
         </div>
       </div>
 

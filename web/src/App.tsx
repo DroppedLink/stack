@@ -219,7 +219,9 @@ function AppContent() {
         ) : view === 'image' ? (
           <ErrorBoundary>
             <ImageStudio
-              fluxDevRunning={models.some((m) => m.id === 'flux-dev' && m.status === 'running')}
+              imageModelRunning={models.some((m) => m.type === 'image_gen' && m.status === 'running')}
+              imageModelId={models.find((m) => m.type === 'image_gen' && m.status === 'running')?.id ?? ''}
+              onStart={handleStart}
             />
           </ErrorBoundary>
         ) : view === 'chat' ? (
