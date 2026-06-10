@@ -54,7 +54,7 @@ _generation_lock = asyncio.Lock()
 _THUMBNAIL_DIR = Path("generations/thumbnails")
 _THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
 
-_SERVICE_ID = "flux-dev"
+_SERVICE_ID = "flux-klein"
 
 
 def init_image(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):
@@ -74,7 +74,7 @@ def _schedule_generation_task(gen_id: str, config: ImageConfig, delay: float):
             # Check if still scheduled (not cancelled)
             gen = await _db.get_image_generation(gen_id)
             if gen and gen.status == "scheduled":
-                # Auto-start flux-dev if needed
+                # Auto-start flux-klein if needed
                 success, _, err = await ensure_service_running(
                     _SERVICE_ID, _supervisor, _db, _config, _arbiter,
                 )
@@ -164,13 +164,13 @@ async def _start_scheduled_checker():
 def _find_lora_dir() -> Path | None:
     """Find the LoRA directory for the image model.
 
-    Looks up the flux-dev service config to find the model path,
+    Looks up the flux-klein service config to find the model path,
     then checks for a loras/ subdirectory.
     """
     if _config is None:
         return None
 
-    # Find the service config for flux-dev
+    # Find the service config for flux-klein
     svc = None
     for s in _config.builtin_services:
         if s.id == _SERVICE_ID:
@@ -291,7 +291,7 @@ async def generate_image(data: ImageGenerateRequest):
                 if gen:
                     return {"status": "completed", "id": cached_gen, "cached": True, "generation": gen}
 
-    # Auto-start flux-dev if needed
+    # Auto-start flux-klein if needed
     success, was_running, err = await ensure_service_running(
         _SERVICE_ID, _supervisor, _db, _config, _arbiter,
     )
@@ -480,7 +480,7 @@ async def generate_image_batch(data: list[ImageGenerateRequest]):
     if len(data) > 10:
         raise HTTPException(400, "Maximum batch size is 10")
 
-    # Auto-start flux-dev if needed
+    # Auto-start flux-klein if needed
     success, was_running, err = await ensure_service_running(
         _SERVICE_ID, _supervisor, _db, _config, _arbiter,
     )

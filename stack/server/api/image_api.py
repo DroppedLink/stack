@@ -43,7 +43,7 @@ _db = None
 _config = None
 _arbiter = None
 
-_SERVICE_ID = "flux-dev"
+_SERVICE_ID = "flux-klein"
 
 
 def init_image_api(supervisor, db, config=None, arbiter=None):
@@ -139,7 +139,7 @@ async def list_loras():
 @router.post("/generate")
 async def external_generate(req: ExternalGenerateRequest):
     """Generate images with the given configuration."""
-    # Auto-start flux-dev if needed
+    # Auto-start flux-klein if needed
     if _config and _arbiter:
         success, _was_running, err = await ensure_service_running(
             _SERVICE_ID, _supervisor, _db, _config, _arbiter,
@@ -277,7 +277,7 @@ async def external_generate_batch(req: ExternalBatchRequest):
     if len(req.generations) > 10:
         raise HTTPException(400, "Maximum batch size is 10")
 
-    # Auto-start flux-dev if needed
+    # Auto-start flux-klein if needed
     if _config and _arbiter:
         success, _was_running, err = await ensure_service_running(
             _SERVICE_ID, _supervisor, _db, _config, _arbiter,

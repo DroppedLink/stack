@@ -24,7 +24,7 @@ models:
       backend: vllm
       priority: 3
       max_context: 4096
-    flux-dev-fp8:
+    FLUX.2-klein-9B:
       backend: diffusers
       priority: 7
 
@@ -84,13 +84,13 @@ services:
       VLLM_GPU_MEMORY_UTILIZATION: "0.62"
     note: "INT4 quantized. Custom proxy on port 8000 for thinking/fast modes."
 
-  - id: flux-dev
-    name: "Flux Dev (FP8)"
+  - id: flux-klein
+    name: "FLUX.2 Klein 9B"
     type: image_gen
     backend: diffusers
     runner: stack.runners.diffusers_server
-    model_name: flux-dev-fp8
-    estimated_vram_gb: 16
+    model_name: FLUX.2-klein-9B
+    estimated_vram_gb: 18
     priority: 7
     capabilities: [text_to_image, image_to_image, lora]
     port: 8014

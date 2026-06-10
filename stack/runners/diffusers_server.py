@@ -43,6 +43,7 @@ _generation_lock = asyncio.Lock()
 # Default generation params per pipeline type
 _PIPELINE_DEFAULTS: dict[str, dict] = {
     "FluxPipeline": {"guidance_scale": 3.5, "steps": 28},
+    "Flux2KleinPipeline": {"guidance_scale": 3.5, "steps": 8},
     "StableDiffusionXLPipeline": {"guidance_scale": 7.5, "steps": 30},
     "StableDiffusionPipeline": {"guidance_scale": 7.5, "steps": 30},
 }
