@@ -815,55 +815,18 @@ async def list_history(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
-    """List music generations with search and filter support."""
-    results = await _db.list_music_generations(
+    """List music generations with SQL-level search and filter support."""
+    tag_list = [t.strip() for t in tags.split(",")] if tags else None
+    return await _db.list_music_generations(
         starred_only=bool(starred),
         limit=limit,
         offset=offset,
+        search=search,
+        genre=genre,
+        tags=tag_list,
+        date_from=date_from,
+        date_to=date_to,
     )
-
-    # Client-side filtering for now (could be pushed to DB for performance)
-    if search or genre or tags or date_from or date_to:
-        filtered = []
-        tag_filter_list = [t.strip() for t in tags.split(",")] if tags else None
-
-        for gen in results:
-            # Search filter
-            if search:
-                search_lower = search.lower()
-                searchable = f"{gen.config.title or ''} {gen.config.genre or ''} {gen.config.lyrics or ''}".lower()
-                if search_lower not in searchable:
-                    continue
-
-            # Genre filter
-            if genre and gen.config.genre != genre:
-                continue
-
-            # Tags filter
-            if tag_filter_list:
-                if not any(t in gen.tags for t in tag_filter_list):
-                    continue
-
-            # Date range filter
-            if date_from or date_to:
-                try:
-                    created_date = datetime.fromisoformat(gen.created_at or "").replace(tzinfo=timezone.utc)
-                    if date_from:
-                        start = datetime.fromisoformat(date_from).replace(tzinfo=timezone.utc)
-                        if created_date < start:
-                            continue
-                    if date_to:
-                        end = datetime.fromisoformat(date_to).replace(tzinfo=timezone.utc, hour=23, minute=59, second=59)
-                        if created_date > end:
-                            continue
-                except ValueError:
-                    logger.warning("Invalid date format in history filter")
-
-            filtered.append(gen)
-
-        results = filtered
-
-    return results
 
 
 @router.patch("/music/history/{gen_id}")

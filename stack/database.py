@@ -476,11 +476,51 @@ class Database:
             )
         await self._conn.commit()
 
-    async def list_music_generations(self, starred_only: bool = False, limit: int = 50, offset: int = 0) -> list["MusicGeneration"]:
+    async def list_music_generations(
+        self,
+        starred_only: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+        search: str | None = None,
+        genre: str | None = None,
+        tags: list[str] | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> list["MusicGeneration"]:
+        """List music generations with optional SQL-level filtering."""
         base = "SELECT * FROM music_history"
-        where = " WHERE starred = 1" if starred_only else ""
+        conditions = []
+        params = []
+
+        if starred_only:
+            conditions.append("starred = 1")
+
+        if search:
+            conditions.append("(title LIKE ? OR genre LIKE ? OR lyrics LIKE ? OR caption LIKE ?)")
+            term = f"%{search}%"
+            params.extend([term, term, term, term])
+
+        if genre:
+            conditions.append("genre LIKE ?")
+            params.append(f"%{genre}%")
+
+        if tags:
+            for tag in tags:
+                conditions.append("tags LIKE ?")
+                params.append(f'%"{tag}"%')
+
+        if date_from:
+            conditions.append("created_at >= ?")
+            params.append(date_from)
+
+        if date_to:
+            conditions.append("created_at <= ?")
+            params.append(f"{date_to}T23:59:59")
+
+        where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
         q = f"{base}{where} ORDER BY created_at DESC LIMIT ? OFFSET ?"
-        cursor = await self._conn.execute(q, (limit, offset))
+        params.extend([limit, offset])
+        cursor = await self._conn.execute(q, params)
         rows = await cursor.fetchall()
         return [self._row_to_music_generation(r) for r in rows]
 
