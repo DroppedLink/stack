@@ -90,7 +90,7 @@ services:
     backend: diffusers
     runner: stack.runners.diffusers_server
     model_name: FLUX.2-klein-9B
-    estimated_vram_gb: 18
+    estimated_vram_gb: 40
     priority: 7
     capabilities: [text_to_image, image_to_image, lora]
     port: 8014
