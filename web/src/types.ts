@@ -165,6 +165,9 @@ export interface MusicConfig {
   lora_strength: number;
   output_format?: 'wav' | 'mp3' | 'ogg' | 'flac';
   scheduled_for?: string; // ISO 8601 datetime string for scheduled generation
+  seed?: number | null;
+  fade_in?: number;
+  fade_out?: number;
 }
 
 export interface LoRAModel {

@@ -230,6 +230,7 @@ class MusicGeneration(BaseModel):
     created_at: str = ""
     starred: bool = False
     tags: list[str] = []
+    scheduled_for: str | None = None
 
 
 class ServiceHealthCheck(BaseModel):

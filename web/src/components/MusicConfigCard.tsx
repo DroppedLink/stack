@@ -23,9 +23,17 @@ export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onC
   const [audioError, setAudioError] = useState<string | null>(null);
   // Track which number fields are currently empty (user cleared them)
   const [emptyFields, setEmptyFields] = useState<Set<string>>(new Set());
+  const [outputFormat, setOutputFormat] = useState<'mp3' | 'wav' | 'ogg' | 'flac'>(
+    card.config.output_format ?? 'mp3'
+  );
 
   // Clear audio error when a new generation starts
   useEffect(() => { setAudioError(null); }, [card.generationId]);
+
+  // Sync output format from config
+  useEffect(() => {
+    setOutputFormat(card.config.output_format ?? 'mp3');
+  }, [card.config.output_format]);
 
   function handleSave() {
     onUpdate(editConfig);
@@ -64,7 +72,7 @@ export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onC
               setEmptyFields((prev) => { const next = new Set(prev); next.delete(key); return next; });
               setEditConfig({
                 ...editConfig,
-                [key]: key === 'guidance_scale' ? parseFloat(val) || 0 : parseInt(val) || 0,
+                [key]: (key === 'guidance_scale' || key === 'fade_in' || key === 'fade_out') ? parseFloat(val) || 0 : parseInt(val) || 0,
               });
             }
           }}
@@ -163,6 +171,30 @@ export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onC
                 ...loras.map(l => ({ value: l.name, label: l.display_name })),
               ])}
               {field('LoRA Strength', 'lora_strength', 'number')}
+              <div className="col-span-2 border-t border-gray-200 dark:border-gray-700 pt-2 mt-1">
+                <span className="text-xs text-gray-400 dark:text-gray-500 uppercase tracking-wide">Output & Processing</span>
+              </div>
+              {field('Output Format', 'output_format', 'select', [
+                { value: 'mp3', label: 'MP3' },
+                { value: 'wav', label: 'WAV (lossless)' },
+                { value: 'ogg', label: 'OGG' },
+                { value: 'flac', label: 'FLAC (lossless)' },
+              ])}
+              <div className="space-y-1">
+                <label className="text-xs text-gray-400 dark:text-gray-500">Seed (optional)</label>
+                <input
+                  type="number"
+                  placeholder="Random"
+                  value={editConfig.seed ?? ''}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setEditConfig({ ...editConfig, seed: val === '' ? undefined : parseInt(val) || 0 });
+                  }}
+                  className={inputCls}
+                />
+              </div>
+              {field('Fade In (s)', 'fade_in', 'number')}
+              {field('Fade Out (s)', 'fade_out', 'number')}
               {editConfig.lora_name && (() => {
                 const selectedLora = loras.find(l => l.name === editConfig.lora_name);
                 return selectedLora?.trigger_words ? (
@@ -221,8 +253,14 @@ export function MusicConfigCard({ card, loras, onSelect, onUpdate, onDelete, onC
             {card.generationId && (
               <div>
                 <audio controls className="h-7 w-full max-w-[200px]" preload="none" onError={() => setAudioError('Failed to load audio')}>
-                  <source src={`/api/v1/music/generate/${card.generationId}/audio`} type="audio/mpeg" />
+                  <source src={`/api/v1/music/generate/${card.generationId}/audio?output_format=${outputFormat}`} type={outputFormat === 'wav' ? 'audio/wav' : outputFormat === 'ogg' ? 'audio/ogg' : outputFormat === 'flac' ? 'audio/flac' : 'audio/mpeg'} />
                 </audio>
+                <img
+                  src={`/api/v1/music/generate/${card.generationId}/waveform`}
+                  alt="Waveform"
+                  className="mt-1 h-10 w-full max-w-[200px] rounded"
+                  onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
+                />
                 {audioError && <p className="text-[10px] text-red-600 dark:text-red-400 mt-0.5">{audioError}</p>}
               </div>
             )}

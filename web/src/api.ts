@@ -129,14 +129,20 @@ export const api = {
     }),
   getMusicGeneration: (id: string) =>
     request<MusicGeneration>(`/music/generate/${id}`),
-  getMusicGenerationAudio: (id: string) =>
-    requestBlob(`/music/generate/${id}/audio`),
+  getMusicGenerationAudio: (id: string, format?: string) =>
+    requestBlob(`/music/generate/${id}/audio${format ? '?output_format=' + format : ''}`),
   fetchLoRAs: () =>
     request<LoRAModel[]>('/music/loras'),
 
   // Music Library
-  listMusicHistory: (starred?: boolean) =>
-    request<MusicGeneration[]>(`/music/history${starred ? '?starred=true' : ''}`),
+  listMusicHistory: (params?: { starred?: boolean; search?: string; genre?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.starred) searchParams.set('starred', 'true');
+    if (params?.search) searchParams.set('search', params.search);
+    if (params?.genre) searchParams.set('genre', params.genre);
+    const qs = searchParams.toString();
+    return request<MusicGeneration[]>(`/music/history${qs ? '?' + qs : ''}`);
+  },
   deleteMusicHistory: (id: string) =>
     request<{ status: string }>(`/music/history/${id}`, { method: 'DELETE' }),
   updateMusicHistory: (id: string, data: { starred?: boolean; tags?: string[] }) =>

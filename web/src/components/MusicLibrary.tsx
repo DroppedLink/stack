@@ -12,6 +12,8 @@ export function MusicLibrary() {
   const [filter, setFilter] = useState<'all' | 'starred'>('all');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [confirmDeleteSample, setConfirmDeleteSample] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [genreFilter, setGenreFilter] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
   const { addToast } = useToast();
 
@@ -19,9 +21,18 @@ export function MusicLibrary() {
     reload();
   }, []);
 
-  async function reload() {
+  // Debounced search
+  useEffect(() => {
+    if (tab !== 'generations') return;
+    const timer = setTimeout(() => {
+      reload(searchQuery, genreFilter);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchQuery, genreFilter, tab, filter]);
+
+  async function reload(search?: string, genre?: string) {
     const [gens, samps] = await Promise.all([
-      api.listMusicHistory().catch(() => []),
+      api.listMusicHistory({ search: search || undefined, genre: genre || undefined, starred: filter === 'starred' ? true : undefined }).catch(() => []),
       api.listMusicSamples().catch(() => []),
     ]);
     setGenerations(gens);
@@ -39,13 +50,13 @@ export function MusicLibrary() {
     setConfirmDelete(null);
   }
 
-  async function downloadAudio(gen: MusicGeneration) {
+  async function downloadAudio(gen: MusicGeneration, format: string = 'mp3') {
     try {
-      const { blob } = await api.getMusicGenerationAudio(gen.id);
+      const { blob } = await api.getMusicGenerationAudio(gen.id, format);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${gen.config.title || gen.id}.mp3`;
+      a.download = `${gen.config.title || gen.id}.${format}`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -110,6 +121,27 @@ export function MusicLibrary() {
             </button>
           </div>
         )}
+        {tab === 'generations' && (
+          <div className="flex items-center gap-2 ml-auto">
+            <input
+              type="text"
+              placeholder="Search..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-32 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs text-gray-900 dark:text-gray-300 focus:border-violet-500 focus:outline-none placeholder-gray-400 dark:placeholder-gray-500"
+            />
+            <select
+              value={genreFilter}
+              onChange={(e) => setGenreFilter(e.target.value)}
+              className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs text-gray-900 dark:text-gray-300 focus:border-violet-500 focus:outline-none"
+            >
+              <option value="">All Genres</option>
+              {Array.from(new Set(generations.map(g => g.config.genre).filter(Boolean))).sort().map(genre => (
+                <option key={genre} value={genre}>{genre}</option>
+              ))}
+            </select>
+          </div>
+        )}
         {tab === 'samples' && (
           <button
             onClick={() => fileRef.current?.click()}
@@ -151,9 +183,17 @@ export function MusicLibrary() {
                 </div>
 
                 {gen.audio_path && (
-                  <audio controls className="h-7 w-full" preload="none">
-                    <source src={`/api/v1/music/generate/${gen.id}/audio`} type="audio/mpeg" />
-                  </audio>
+                  <>
+                    <audio controls className="h-7 w-full" preload="none">
+                      <source src={`/api/v1/music/generate/${gen.id}/audio`} type="audio/mpeg" />
+                    </audio>
+                    <img
+                      src={`/api/v1/music/generate/${gen.id}/waveform`}
+                      alt="Waveform"
+                      className="h-10 w-full rounded"
+                      onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
+                    />
+                  </>
                 )}
 
                 <div className="flex items-center gap-1.5">
@@ -163,12 +203,25 @@ export function MusicLibrary() {
                   >
                     {gen.starred ? '★' : '☆'}
                   </button>
-                  <button
-                    onClick={() => downloadAudio(gen)}
-                    className="rounded px-2 py-1 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
-                  >
-                    Download
-                  </button>
+                  <div className="relative group">
+                    <button
+                      onClick={() => downloadAudio(gen)}
+                      className="rounded px-2 py-1 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
+                    >
+                      Download
+                    </button>
+                    <div className="absolute left-0 top-full mt-1 hidden group-hover:flex flex-col rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-lg z-10 py-1 min-w-[80px]">
+                      {(['mp3', 'wav', 'ogg', 'flac'] as const).map(fmt => (
+                        <button
+                          key={fmt}
+                          onClick={(e) => { e.stopPropagation(); downloadAudio(gen, fmt); }}
+                          className="px-3 py-1 text-xs text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 text-left"
+                        >
+                          .{fmt.toUpperCase()}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   {confirmDelete === gen.id ? (
                     <div className="ml-auto flex gap-1">
                       <button onClick={() => deleteGen(gen.id)} className="rounded bg-red-100 dark:bg-red-900/60 px-2 py-1 text-xs text-red-700 dark:text-red-300 hover:bg-red-200 dark:hover:bg-red-900">Delete</button>

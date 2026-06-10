@@ -428,10 +428,12 @@ class Database:
 
     # --- Music History ---
 
-    async def save_music_generation(self, config: "MusicConfig") -> "MusicGeneration":
+    async def save_music_generation(self, config: "MusicConfig",
+                                     scheduled_for: str | None = None) -> "MusicGeneration":
         from stack.models import MusicGeneration
         gen_id = str(uuid.uuid4())[:8]
         now = datetime.now(timezone.utc).isoformat()
+        status = "scheduled" if scheduled_for else "pending"
         await self._conn.execute(
             """INSERT INTO music_history
                (id, title, lyrics, caption, genre, sub_style, tempo, mood,
@@ -439,9 +441,9 @@ class Database:
                 key, time_signature, instrumental,
                 inference_steps, guidance_scale, negative_prompt,
                 solver, bitrate, lora_name, lora_strength,
-                status, created_at, starred, tags)
+                status, created_at, starred, tags, scheduled_for)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                'pending', ?, 0, '[]')""",
+                ?, ?, 0, '[]', ?)""",
             (gen_id, config.title, config.lyrics, config.caption,
              config.genre, config.sub_style, config.tempo, config.mood,
              config.instrumentation, config.vocal_description,
@@ -450,10 +452,11 @@ class Database:
              config.inference_steps, config.guidance_scale, config.negative_prompt,
              config.solver, config.bitrate,
              config.lora_name, config.lora_strength,
-             now),
+             status, now, scheduled_for),
         )
         await self._conn.commit()
-        return MusicGeneration(id=gen_id, config=config, created_at=now)
+        return MusicGeneration(id=gen_id, config=config, created_at=now,
+                               status=status, scheduled_for=scheduled_for)
 
     async def get_music_generation(self, gen_id: str) -> "MusicGeneration | None":
         cursor = await self._conn.execute(
@@ -463,18 +466,38 @@ class Database:
         return self._row_to_music_generation(row) if row else None
 
     async def update_music_generation_status(self, gen_id: str, status: str,
-                                              audio_path: str | None = None):
+                                              audio_path: str | None = None,
+                                              scheduled_for: str | None = ...):
+        """Update a music generation's status.
+
+        Args:
+            gen_id: Generation ID
+            status: New status string
+            audio_path: Optional audio file path
+            scheduled_for: Pass a string to set, None to clear, or ... (default) to leave unchanged.
+        """
+        updates = ["status = ?"]
+        params: list = [status]
         if audio_path is not None:
-            await self._conn.execute(
-                "UPDATE music_history SET status = ?, audio_path = ? WHERE id = ?",
-                (status, audio_path, gen_id),
-            )
-        else:
-            await self._conn.execute(
-                "UPDATE music_history SET status = ? WHERE id = ?",
-                (status, gen_id),
-            )
+            updates.append("audio_path = ?")
+            params.append(audio_path)
+        if scheduled_for is not ...:
+            updates.append("scheduled_for = ?")
+            params.append(scheduled_for)
+        params.append(gen_id)
+        await self._conn.execute(
+            f"UPDATE music_history SET {', '.join(updates)} WHERE id = ?",
+            params,
+        )
         await self._conn.commit()
+
+    async def get_scheduled_music_generations(self) -> list["MusicGeneration"]:
+        """Return all generations with status='scheduled'."""
+        cursor = await self._conn.execute(
+            "SELECT * FROM music_history WHERE status = 'scheduled' ORDER BY scheduled_for",
+        )
+        rows = await cursor.fetchall()
+        return [self._row_to_music_generation(r) for r in rows]
 
     async def list_music_generations(
         self,
@@ -579,6 +602,7 @@ class Database:
             created_at=row["created_at"],
             starred=bool(row["starred"]),
             tags=json.loads(row["tags"]) if row["tags"] else [],
+            scheduled_for=row["scheduled_for"] if "scheduled_for" in keys else None,
         )
 
     # --- Activity Log ---

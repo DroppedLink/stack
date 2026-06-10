@@ -145,6 +145,99 @@ def init_music(supervisor: Supervisor, config: StackConfig, db: Database, arbite
     _arbiter = arbiter
 
 
+def _schedule_generation_task(gen_id: str, config: MusicConfig, delay: float):
+    """Create a background task that waits `delay` seconds then runs a generation."""
+
+    async def _run_scheduled():
+        try:
+            await asyncio.sleep(delay)
+            # Check if still scheduled (not cancelled)
+            gen = await _db.get_music_generation(gen_id)
+            if gen and gen.status == "scheduled":
+                # Auto-start ACE-Step if needed
+                success, _, err = await ensure_service_running(
+                    "ace-step", _supervisor, _db, _config, _arbiter,
+                )
+                if not success:
+                    logger.error("Failed to start ACE-Step for scheduled generation: %s", err)
+                    await _db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
+                    return
+
+                endpoint = _get_service_endpoint("ace-step")
+                if not endpoint:
+                    logger.error("ACE-Step service not available for scheduled generation")
+                    await _db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
+                    return
+
+                gen_dir = Path("generations")
+                req_id = request_id.get()
+                await _run_generation(gen_id, config, gen_dir, endpoint, req_id)
+        except Exception as e:
+            logger.error("Scheduled generation failed for %s: %s", gen_id, e)
+            await _db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
+
+    task = asyncio.create_task(_run_scheduled())
+
+    def _on_task_done(t: asyncio.Task):
+        _running_generations.discard(t)
+        if not t.cancelled() and (exc := t.exception()):
+            logger.error("Scheduled generation task failed: %s", exc)
+
+    _running_generations.add(task)
+    task.add_done_callback(_on_task_done)
+
+
+async def _start_scheduled_checker():
+    """On startup, recover any scheduled generations that survived a restart.
+
+    Queries the DB for generations with status='scheduled'. For each one:
+    - If scheduled_for is in the past, execute immediately.
+    - If in the future, re-schedule with asyncio.sleep.
+    """
+    try:
+        scheduled = await _db.get_scheduled_music_generations()
+        if not scheduled:
+            return
+
+        now = datetime.now(timezone.utc)
+        logger.info("Found %d scheduled generation(s) to recover", len(scheduled))
+
+        for gen in scheduled:
+            if not gen.scheduled_for:
+                logger.warning(
+                    "Scheduled generation %s has no scheduled_for time; executing immediately",
+                    gen.id,
+                )
+                delay = 0
+            else:
+                try:
+                    scheduled_time = datetime.fromisoformat(gen.scheduled_for)
+                except ValueError:
+                    logger.error(
+                        "Invalid scheduled_for '%s' for generation %s; executing immediately",
+                        gen.scheduled_for, gen.id,
+                    )
+                    delay = 0
+                else:
+                    remaining = (scheduled_time - now).total_seconds()
+                    if remaining <= 0:
+                        logger.info(
+                            "Scheduled generation %s is overdue (%.0fs); executing immediately",
+                            gen.id, -remaining,
+                        )
+                        delay = 0
+                    else:
+                        delay = remaining
+                        logger.info(
+                            "Re-scheduling generation %s in %.0fs (scheduled_for=%s)",
+                            gen.id, delay, gen.scheduled_for,
+                        )
+
+            _schedule_generation_task(gen.id, gen.config, delay)
+    except Exception as e:
+        logger.error("Failed to recover scheduled generations: %s", e)
+
+
 # --- LoRA Models ---
 
 
@@ -499,43 +592,15 @@ async def schedule_music_generation(
 
     config = data.config
 
-    # Create a generation record with status "scheduled"
-    generation = await _db.save_music_generation(config)
-    await _db.update_music_generation_status(generation.id, "scheduled")
+    # Create a generation record with status "scheduled" and persist the scheduled_for time
+    scheduled_for_iso = scheduled_time.isoformat()
+    generation = await _db.save_music_generation(config, scheduled_for=scheduled_for_iso)
 
     # Calculate delay in seconds
     delay = (scheduled_time - now).total_seconds()
 
     # Schedule the task
-    async def _run_scheduled():
-        try:
-            await asyncio.sleep(delay)
-            # Check if still scheduled (not cancelled)
-            gen = await _db.get_music_generation(generation.id)
-            if gen and gen.status == "scheduled":
-                # Auto-start ACE-Step if needed
-                success, _, err = await ensure_service_running(
-                    "ace-step", _supervisor, _db, _config, _arbiter,
-                )
-                if not success:
-                    logger.error("Failed to start ACE-Step for scheduled generation: %s", err)
-                    await _db.update_music_generation_status(generation.id, "failed")
-                    return
-
-                endpoint = _get_service_endpoint("ace-step")
-                if not endpoint:
-                    logger.error("ACE-Step service not available for scheduled generation")
-                    await _db.update_music_generation_status(generation.id, "failed")
-                    return
-
-                gen_dir = Path("generations")
-                req_id = request_id.get()
-                await _run_generation(generation.id, config, gen_dir, endpoint, req_id)
-        except Exception as e:
-            logger.error("Scheduled generation failed for %s: %s", generation.id, e)
-            await _db.update_music_generation_status(generation.id, "failed")
-
-    asyncio.create_task(_run_scheduled())
+    _schedule_generation_task(generation.id, config, delay)
 
     await _db.log_activity(
         "generation",
@@ -545,7 +610,7 @@ async def schedule_music_generation(
         status="info",
         metadata={
             "gen_id": generation.id,
-            "scheduled_for": scheduled_for,
+            "scheduled_for": scheduled_for_iso,
             "delay_seconds": delay,
         },
     )
@@ -553,7 +618,7 @@ async def schedule_music_generation(
     return {
         "id": generation.id,
         "status": "scheduled",
-        "scheduled_for": scheduled_for,
+        "scheduled_for": scheduled_for_iso,
         "delay_seconds": delay,
     }
 

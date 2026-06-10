@@ -28,7 +28,7 @@ from stack.server.api.voice_presets import router as voice_presets_router, _voic
 from stack.server.api.voice_history import router as voice_history_router
 from stack.server.api.voice_batch import router as voice_batch_router
 from stack.server.api.voice_api import init_voice_api, router as voice_api_router
-from stack.server.api.music import router as music_router, init_music
+from stack.server.api.music import router as music_router, init_music, _start_scheduled_checker
 from stack.server.api.music_api import init_music_api, router as music_api_router
 from stack.server.api.templates import router as templates_router, init_templates
 from stack.server.api.conversations import router as conversations_router, init_conversations
@@ -115,6 +115,7 @@ async def lifespan(app: FastAPI):
 
     init_voice(supervisor, config, db, arbiter)
     init_music(supervisor, config, db, arbiter)
+    await _start_scheduled_checker()
     init_templates(db)
     init_conversations(db)
     init_voice_api(supervisor, db, _voices_dir(), config, arbiter)
