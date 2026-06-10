@@ -214,8 +214,8 @@ async def system_status():
 
 
 @router.get("/models", response_model=list[ModelInfo])
-async def list_models():
-    return await _db.list_models()
+async def list_models(limit: int = 200, offset: int = 0):
+    return await _db.list_models(limit=limit, offset=offset)
 
 
 @router.get("/models/{model_id}", response_model=ModelInfo)
@@ -232,7 +232,13 @@ async def start_model(model_id: str):
     if not model:
         raise HTTPException(404, f"Model '{model_id}' not found")
     if model.status == ModelStatus.RUNNING:
-        raise HTTPException(409, f"Model '{model_id}' is already running")
+        # Check for stale state: DB says running but no actual process exists
+        if _supervisor.is_running(model_id):
+            raise HTTPException(409, f"Model '{model_id}' is already running")
+        # Stale DB state — clean up so we can proceed
+        logger.warning("Model %s marked as running but no process found; fixing stale state", model_id)
+        _arbiter.release(model_id)
+        await _db.update_status(model_id, ModelStatus.AVAILABLE)
 
     if not _arbiter.can_fit(model.estimated_vram):
         all_models = await _db.list_models()
@@ -303,6 +309,7 @@ async def restart_model(model_id: str):
     if model.status == ModelStatus.RUNNING:
         await _supervisor.stop_model(model_id)
         _arbiter.release(model_id)
+        await _db.update_status(model_id, ModelStatus.AVAILABLE)
 
     return await start_model(model_id)
 

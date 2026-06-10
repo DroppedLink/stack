@@ -17,7 +17,9 @@ import logging
 import os
 import platform
 import time
+import uuid
 from pathlib import Path
+from typing import Optional
 
 from contextlib import asynccontextmanager
 
@@ -27,6 +29,26 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 logger = logging.getLogger("acestep_runner")
+
+# Try to import lyrics normalizer (may not be available yet)
+try:
+    from stack.core.lyrics_normalizer import normalize_lyrics
+    _has_lyrics_normalizer = True
+except ImportError:
+    _has_lyrics_normalizer = False
+    normalize_lyrics = None
+    logger.info("lyrics_normalizer not available, lyrics preprocessing skipped")
+
+# Try to import librosa for BPM/key detection (may not be installed)
+try:
+    import librosa
+    import numpy as np
+    _has_librosa = True
+except ImportError:
+    _has_librosa = False
+    librosa = None
+    np = None
+    logger.info("librosa not available, BPM/key auto-detection disabled")
 
 _CANDIDATE_PATHS = [
     Path.home() / "apps" / "ACE-Step-1.5",
@@ -76,6 +98,13 @@ _gradio_host: str = "0.0.0.0"
 _model_ready: bool = False
 _init_error: str | None = None
 _init_permanently_failed: bool = False
+
+# Generation tracking for richer health endpoint
+_current_generation_id: Optional[str] = None
+_generations_completed: int = 0
+_generation_times: list[float] = []  # Track last 100 generation times
+_current_lora_name: Optional[str] = None
+_generation_lock = asyncio.Lock()
 
 
 def _find_acestep() -> Path | None:
@@ -352,6 +381,11 @@ async def health():
     gradio_alive = _gradio_process is not None and _gradio_process.returncode is None
     model_status = await _check_model_loaded()
 
+    # Calculate average generation time
+    avg_time = None
+    if _generation_times:
+        avg_time = sum(_generation_times) / len(_generation_times)
+
     if not gradio_alive:
         return JSONResponse(
             {
@@ -360,6 +394,10 @@ async def health():
                 "model_loaded": False,
                 "returncode": _gradio_process.returncode if _gradio_process else None,
                 "init_error": _init_error,
+                "generations_completed": _generations_completed,
+                "average_generation_time_seconds": avg_time,
+                "current_generation": _current_generation_id,
+                "lora_loaded": _current_lora_name,
             },
             status_code=503,
         )
@@ -374,6 +412,10 @@ async def health():
                     "gradio_port": _gradio_port,
                     "init_error": "Model initialization failed after 3 attempts. Manual restart required.",
                     "permanently_failed": True,
+                    "generations_completed": _generations_completed,
+                    "average_generation_time_seconds": avg_time,
+                    "current_generation": _current_generation_id,
+                    "lora_loaded": _current_lora_name,
                 },
                 status_code=503,
             )
@@ -384,6 +426,10 @@ async def health():
                 "model_loaded": False,
                 "gradio_port": _gradio_port,
                 "init_error": _init_error,
+                "generations_completed": _generations_completed,
+                "average_generation_time_seconds": avg_time,
+                "current_generation": _current_generation_id,
+                "lora_loaded": _current_lora_name,
             },
             status_code=503,
         )
@@ -393,6 +439,10 @@ async def health():
         "gradio_alive": True,
         "model_loaded": True,
         "gradio_port": _gradio_port,
+        "generations_completed": _generations_completed,
+        "average_generation_time_seconds": avg_time,
+        "current_generation": _current_generation_id,
+        "lora_loaded": _current_lora_name,
     }
 
 
@@ -403,6 +453,45 @@ async def trigger_init():
         return {"status": "already_initialized"}
     asyncio.create_task(_init_model())
     return {"status": "init_started"}
+
+
+def _detect_bpm_and_key(audio_path: str) -> tuple[Optional[float], Optional[str]]:
+    """Detect BPM and musical key from an audio file using librosa.
+
+    Returns:
+        Tuple of (bpm, key). Returns (None, None) if detection fails or librosa unavailable.
+    """
+    if not _has_librosa or librosa is None:
+        logger.warning("librosa not available for BPM/key detection")
+        return None, None
+
+    try:
+        y, sr = librosa.load(audio_path, duration=120)  # Load first 2 minutes
+        tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+        bpm = float(tempo)
+
+        # Key detection using chromagram
+        chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+        key_estimate = librosa.key.chroma_key_to_notes(librosa.key.key_to_degrees(chroma))
+        if key_estimate and len(key_estimate) > 0:
+            # Map to standard key notation
+            key_map = {
+                'C': 'C', 'C#': 'C#', 'Db': 'Db', 'D': 'D', 'D#': 'D#',
+                'Eb': 'Eb', 'E': 'E', 'F': 'F', 'F#': 'F#', 'Gb': 'Gb',
+                'G': 'G', 'G#': 'G#', 'Ab': 'Ab', 'A': 'A', 'A#': 'A#',
+                'Bb': 'Bb', 'B': 'B',
+            }
+            detected_key = key_estimate[0] if isinstance(key_estimate, list) else str(key_estimate)
+            key = key_map.get(detected_key, detected_key)
+        else:
+            key = None
+
+        logger.info(f"Detected BPM: {bpm:.2f}, Key: {key}")
+        return bpm, key
+
+    except Exception as e:
+        logger.warning(f"BPM/key detection failed: {e}")
+        return None, None
 
 
 @app.post("/restart-init")
@@ -424,49 +513,99 @@ async def generate(data: dict):
     Accepts a simple JSON body with music config fields.
     Uses ACE-Step's own venv to call gradio_client which handles
     Audio component serialization correctly.
+
+    New features:
+    - Lyrics preprocessing via normalize_lyrics()
+    - Auto BPM/key detection from reference_audio
+    - Stem export (stub - returns graceful message)
+    - Generation tracking for health endpoint
     """
+    global _current_generation_id, _generations_completed, _generation_times, _current_lora_name
+
+    # Check model ready
     if not _model_ready:
         return JSONResponse(
             {"status": "error", "detail": "Model not initialized"},
             status_code=503,
         )
 
-    acestep_dir = _find_acestep()
-    if not acestep_dir:
-        return JSONResponse(
-            {"status": "error", "detail": "ACE-Step installation not found"},
-            status_code=500,
-        )
+    # Serialize generations (one at a time)
+    async with _generation_lock:
+        acestep_dir = _find_acestep()
+        if not acestep_dir:
+            return JSONResponse(
+                {"status": "error", "detail": "ACE-Step installation not found"},
+                status_code=500,
+            )
 
-    caption = data.get("caption", "")
-    lyrics = data.get("lyrics", "")
-    bpm = data.get("bpm", 120)
-    duration = data.get("duration", -1)
-    language = data.get("language", "unknown")
-    batch_size = data.get("batch_size", 1)
-    key = data.get("key", "")
-    time_sig = data.get("time_signature", "")
-    inference_steps = data.get("inference_steps", 20)
-    guidance_scale = data.get("guidance_scale", 15.0)
-    negative_prompt = data.get("negative_prompt", "NO USER INPUT")
-    solver = data.get("solver", "heun")
-    bitrate = data.get("bitrate", "320k")
-    lora_name = data.get("lora_name", "")
-    lora_strength = data.get("lora_strength", 1.0)
+        # Extract parameters
+        caption = data.get("caption", "")
+        lyrics = data.get("lyrics", "")
+        bpm = data.get("bpm", 120)
+        duration = data.get("duration", -1)
+        language = data.get("language", "unknown")
+        batch_size = data.get("batch_size", 1)
+        key = data.get("key", "")
+        time_sig = data.get("time_signature", "")
+        inference_steps = data.get("inference_steps", 20)
+        guidance_scale = data.get("guidance_scale", 15.0)
+        negative_prompt = data.get("negative_prompt", "NO USER INPUT")
+        solver = data.get("solver", "heun")
+        bitrate = data.get("bitrate", "320k")
+        lora_name = data.get("lora_name", "")
+        lora_strength = data.get("lora_strength", 1.0)
 
-    neg_prompt_repr = repr(negative_prompt) if negative_prompt else '"NO USER INPUT"'
-    key_repr = repr(key) if key else '""'
-    time_sig_repr = repr(time_sig) if time_sig else '""'
-    solver_repr = repr(solver)
-    bitrate_repr = repr(bitrate)
+        # New optional parameters
+        auto_detect_bpm = data.get("auto_detect_bpm", False)
+        auto_detect_key = data.get("auto_detect_key", False)
+        reference_audio = data.get("reference_audio", "")  # Path to reference audio
+        export_stems = data.get("export_stems", False)
 
-    lora_load_block = ""
-    lora_unload_block = "    pass\n"
-    if lora_name:
-        lora_dir = acestep_dir / "loras" / lora_name
-        if lora_dir.is_dir() and (lora_dir / "adapter_config.json").exists():
-            lora_path_repr = repr(str(lora_dir))
-            lora_load_block = f'''
+        # Track current generation
+        generation_id = str(uuid.uuid4())
+        _current_generation_id = generation_id
+        _current_lora_name = lora_name if lora_name else None
+
+        # Lyrics preprocessing
+        if lyrics and _has_lyrics_normalizer and normalize_lyrics:
+            try:
+                original_lyrics = lyrics
+                lyrics = normalize_lyrics(lyrics)
+                logger.info(f"Lyrics preprocessed: {len(original_lyrics)} -> {len(lyrics)} chars")
+            except Exception as e:
+                logger.warning(f"Lyrics normalization failed: {e}, using original")
+
+        # BPM/key auto-detection from reference audio
+        if reference_audio and (auto_detect_bpm or auto_detect_key):
+            ref_path = Path(reference_audio)
+            if ref_path.exists() or reference_audio.startswith("/"):
+                detected_bpm, detected_key = _detect_bpm_and_key(str(ref_path) if ref_path.exists() else reference_audio)
+                if detected_bpm and auto_detect_bpm:
+                    bpm = round(detected_bpm)
+                    logger.info(f"Auto-detected BPM: {bpm}")
+                if detected_key and auto_detect_key:
+                    key = detected_key
+                    logger.info(f"Auto-detected key: {key}")
+
+        # Stem export - stub for now (requires Base/SFT model, not Turbo)
+        if export_stems:
+            logger.info("Stem export requested - not supported with Turbo model")
+            # Note: Would need Base/SFT model with extract/lego tasks
+            # This is a graceful placeholder for future implementation
+
+        neg_prompt_repr = repr(negative_prompt) if negative_prompt else '"NO USER INPUT"'
+        key_repr = repr(key) if key else '""'
+        time_sig_repr = repr(time_sig) if time_sig else '""'
+        solver_repr = repr(solver)
+        bitrate_repr = repr(bitrate)
+
+        lora_load_block = ""
+        lora_unload_block = "    pass\n"
+        if lora_name:
+            lora_dir = acestep_dir / "loras" / lora_name
+            if lora_dir.is_dir() and (lora_dir / "adapter_config.json").exists():
+                lora_path_repr = repr(str(lora_dir))
+                lora_load_block = f'''
 # Load LoRA adapter
 try:
     client.predict({lora_path_repr}, api_name="/load_lora")
@@ -477,14 +616,14 @@ except Exception as e:
     logger.error("LoRA load failed: %s", e)
     raise SystemExit(1)
 '''
-            lora_unload_block = '''    # Unload LoRA adapter
+                lora_unload_block = '''    # Unload LoRA adapter
     try:
         client.predict(api_name="/unload_lora")
     except Exception:
         pass
 '''
 
-    script = f'''
+        script = f'''
 import sys, json
 sys.path.insert(0, "{acestep_dir}")
 from gradio_client import Client
@@ -506,7 +645,7 @@ try:
     if isinstance(result, tuple) and len(result) > 8:
         files = result[8]
         if isinstance(files, list) and len(files) > 0:
-            print(json.dumps({{"status": "completed", "files": [f for f in files if isinstance(f, str) and f.endswith(".mp3")]}}))
+            print(json.dumps({{"status": "completed", "files": [f for f in files if isinstance(f, str) and f.endswith(".mp3")], "generation_id": "{generation_id}"}}))
         else:
             print(json.dumps({{"status": "error", "detail": "No files in result"}}))
     else:
@@ -515,36 +654,57 @@ finally:
 {lora_unload_block}
 '''
 
-    python_bin = str(acestep_dir / ".venv" / "bin" / "python")
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            python_bin, "-c", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
-        output = stdout.decode().strip()
-        last_line = output.split("\n")[-1] if output else ""
+        python_bin = str(acestep_dir / ".venv" / "bin" / "python")
+        start_time = time.monotonic()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                python_bin, "-c", script,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+            elapsed = time.monotonic() - start_time
+            output = stdout.decode().strip()
+            last_line = output.split("\n")[-1] if output else ""
 
-        import json as _json
-        result = _json.loads(last_line)
+            import json as _json
+            result = _json.loads(last_line)
 
-        if result.get("status") == "completed":
-            return result
-        else:
-            return JSONResponse(result, status_code=500)
+            if result.get("status") == "completed":
+                # Update generation tracking
+                _generations_completed += 1
+                _generation_times.append(elapsed)
+                if len(_generation_times) > 100:
+                    _generation_times.pop(0)
 
-    except asyncio.TimeoutError:
-        return JSONResponse(
-            {"status": "error", "detail": "Generation timed out"},
-            status_code=504,
-        )
-    except Exception as e:
-        logger.error("Generation subprocess failed: %s", e)
-        return JSONResponse(
-            {"status": "error", "detail": str(e)},
-            status_code=500,
-        )
+                result["generation_id"] = generation_id
+                result["generation_time_seconds"] = round(elapsed, 2)
+
+                # Add stem export placeholder
+                if export_stems:
+                    result["stems"] = {
+                        "note": "Stem export not supported with Turbo model. Requires Base/SFT model with extract/lego tasks.",
+                        "supported_models": ["acestep-v15-base", "acestep-v15-sft"],
+                    }
+
+                return result
+            else:
+                return JSONResponse(result, status_code=500)
+
+        except asyncio.TimeoutError:
+            return JSONResponse(
+                {"status": "error", "detail": "Generation timed out"},
+                status_code=504,
+            )
+        except Exception as e:
+            logger.error("Generation subprocess failed: %s", e)
+            return JSONResponse(
+                {"status": "error", "detail": str(e)},
+                status_code=500,
+            )
+        finally:
+            # Clear current generation
+            _current_generation_id = None
 
 
 def main():

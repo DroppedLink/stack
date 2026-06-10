@@ -1,24 +1,25 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { ModelInfo } from './types';
 import { api } from './api';
 import { useWebSocket, useKeyboardShortcuts } from './hooks';
 import { ToastProvider, useToast } from './components/Toast';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ThemeProvider, useTheme } from './components/ThemeProvider';
-import { Overview } from './views/Overview';
-import { ModelCatalog } from './views/ModelCatalog';
-import { ModelDetail } from './views/ModelDetail';
-import { ResourcePlanner } from './views/ResourcePlanner';
-import { SystemMonitor } from './views/SystemMonitor';
-import { VoiceStudio } from './views/VoiceStudio';
-import { MusicStudio } from './views/MusicStudio';
-import { MusicWizard } from './views/MusicWizard';
-import { HelpHub } from './views/HelpHub';
-import { ChatView } from './views/ChatView';
-import { VoiceChatView } from './views/VoiceChatView';
-import { ActivityView } from './views/ActivityView';
-import { TemplatesView } from './views/TemplatesView';
-import { SettingsView } from './views/SettingsView';
+
+const Overview = lazy(() => import('./views/Overview').then(m => ({ default: m.Overview })));
+const ModelCatalog = lazy(() => import('./views/ModelCatalog').then(m => ({ default: m.ModelCatalog })));
+const ModelDetail = lazy(() => import('./views/ModelDetail').then(m => ({ default: m.ModelDetail })));
+const ResourcePlanner = lazy(() => import('./views/ResourcePlanner').then(m => ({ default: m.ResourcePlanner })));
+const SystemMonitor = lazy(() => import('./views/SystemMonitor').then(m => ({ default: m.SystemMonitor })));
+const VoiceStudio = lazy(() => import('./views/VoiceStudio').then(m => ({ default: m.VoiceStudio })));
+const MusicStudio = lazy(() => import('./views/MusicStudio').then(m => ({ default: m.MusicStudio })));
+const MusicWizard = lazy(() => import('./views/MusicWizard').then(m => ({ default: m.MusicWizard })));
+const HelpHub = lazy(() => import('./views/HelpHub').then(m => ({ default: m.HelpHub })));
+const ChatView = lazy(() => import('./views/ChatView').then(m => ({ default: m.ChatView })));
+const VoiceChatView = lazy(() => import('./views/VoiceChatView').then(m => ({ default: m.VoiceChatView })));
+const ActivityView = lazy(() => import('./views/ActivityView').then(m => ({ default: m.ActivityView })));
+const TemplatesView = lazy(() => import('./views/TemplatesView').then(m => ({ default: m.TemplatesView })));
+const SettingsView = lazy(() => import('./views/SettingsView').then(m => ({ default: m.SettingsView })));
 
 type View = 'overview' | 'catalog' | 'voice' | 'music' | 'chat' | 'voicechat' | 'planner' | 'monitor' | 'help' | 'activity' | 'library' | 'settings';
 
@@ -68,11 +69,18 @@ function AppContent() {
     setModelsLoading(false);
   }, []);
 
+  // Initial fetch — subsequent updates come via WebSocket
   useEffect(() => {
     refreshModels();
-    const interval = setInterval(refreshModels, 5000);
-    return () => clearInterval(interval);
   }, [refreshModels]);
+
+  // Drive model list from WebSocket broadcasts
+  useEffect(() => {
+    if (status?.models) {
+      setModels(status.models as ModelInfo[]);
+      setModelsLoading(false);
+    }
+  }, [status]);
 
   async function handleStart(id: string) {
     try {
@@ -159,6 +167,7 @@ function AppContent() {
 
       {/* Content */}
       <main className="flex-1 overflow-auto p-6 bg-gray-50 dark:bg-gray-900">
+        <Suspense fallback={<div className="flex items-center justify-center h-full text-gray-400 text-sm">Loading…</div>}>
         {selectedModel ? (
           <ErrorBoundary>
             <ModelDetail
@@ -243,6 +252,7 @@ function AppContent() {
             <SystemMonitor status={status} />
           </ErrorBoundary>
         )}
+        </Suspense>
       </main>
       {manualMode && view === 'music' && (
         <button

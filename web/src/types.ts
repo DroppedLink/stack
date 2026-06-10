@@ -57,6 +57,7 @@ export interface SystemStatus {
   running_models: RunningModel[];
   capabilities: Capabilities;
   hardware: HardwareInfo;
+  models?: ModelInfo[];
 }
 
 export interface EvaluateResponse {
@@ -162,6 +163,8 @@ export interface MusicConfig {
   bitrate: string;
   lora_name: string;
   lora_strength: number;
+  output_format?: 'wav' | 'mp3' | 'ogg' | 'flac';
+  scheduled_for?: string; // ISO 8601 datetime string for scheduled generation
 }
 
 export interface LoRAModel {
@@ -185,10 +188,26 @@ export interface MusicGeneration {
   id: string;
   config: MusicConfig;
   audio_path: string | null;
+  waveform_path?: string | null;
   status: string;
   created_at: string;
   starred: boolean;
   tags: string[];
+  queue_position?: number;
+  queue_eta_seconds?: number;
+  generation_time_seconds?: number;
+  scheduled_for?: string;
+}
+
+export interface MusicHistoryQueryParams {
+  search?: string;
+  genre?: string;
+  starred?: boolean;
+  tags?: string[];
+  date_from?: string;
+  date_to?: string;
+  limit?: number;
+  offset?: number;
 }
 
 export interface MusicConfigCard {

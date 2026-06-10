@@ -13,6 +13,7 @@ export function HelpVoice({ onBack }: { onBack: () => void }) {
       <BatchSection />
       <DialogueSection />
       <StreamingSection />
+      <ConversationPipeline />
       <ExternalSection />
       <SupportedEndpoints />
     </div>
@@ -362,6 +363,48 @@ function StreamingSection() {
 }
 # 3. Receive: binary WAV chunks
 # 4. Final message: { "type": "done", "duration": 2.5, "bytes": 220500 }`}</Code>
+    </>
+  );
+}
+
+function ConversationPipeline() {
+  return (
+    <>
+      <SectionTitle>Voice Conversation Pipeline</SectionTitle>
+      <p className="text-sm text-gray-400">
+        Full voice-to-voice pipeline: <strong className="text-gray-200">STT → LLM → TTS</strong>. Send audio, get back a transcription, LLM response, and synthesized reply audio.
+      </p>
+      <div className="space-y-1 mt-3">
+        <Endpoint method="POST" path="/voice/conversation" desc="Voice-to-voice: audio in → audio + text out" />
+      </div>
+      <p className="text-sm text-gray-400 mt-2">Request body is <code>multipart/form-data</code>:</p>
+      <table className="w-full text-sm mt-2">
+        <thead>
+          <tr className="text-left text-xs text-gray-500 uppercase">
+            <th className="pb-2">Field</th><th className="pb-2">Type</th><th className="pb-2">Required</th><th className="pb-2">Description</th>
+          </tr>
+        </thead>
+        <tbody className="text-gray-400">
+          <tr><td className="py-1 text-gray-200">audio</td><td>file</td><td>yes</td><td>User speech audio</td></tr>
+          <tr><td className="py-1 text-gray-200">voice</td><td>file</td><td>no</td><td>Reference voice for TTS response</td></tr>
+          <tr><td className="py-1 text-gray-200">system_prompt</td><td>string</td><td>no</td><td>LLM system prompt</td></tr>
+          <tr><td className="py-1 text-gray-200">history</td><td>string</td><td>no</td><td>JSON conversation history</td></tr>
+          <tr><td className="py-1 text-gray-200">language</td><td>string</td><td>no</td><td>Language hint (default: "en")</td></tr>
+        </tbody>
+      </table>
+      <Code>{`curl -X POST ${BASE}/api/v1/voice/conversation \\
+  -F "audio=@my_question.wav" \\
+  -F "language=en" \\
+  -F "voice=@reference_voice.wav"
+# Response:
+# {
+#   "transcription": "What is quantum computing?",
+#   "response": "Quantum computing uses quantum mechanics...",
+#   "audio": "<base64-encoded WAV>"
+# }`}</Code>
+      <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 mt-3 text-xs text-amber-300">
+        <strong>Tip:</strong> Requires both Whisper STT and an LLM to be running. The voice reference file is optional — without it, the default TTS voice is used.
+      </div>
     </>
   );
 }

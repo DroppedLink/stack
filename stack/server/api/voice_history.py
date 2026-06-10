@@ -35,8 +35,8 @@ def init_voice_history(supervisor: Supervisor, config: StackConfig, db: Database
 
 
 @router.get("/voice/history")
-async def list_history(starred: bool = False):
-    return await _db.list_generations(starred_only=starred)
+async def list_history(starred: bool = False, limit: int = 50, offset: int = 0):
+    return await _db.list_generations(starred_only=starred, limit=limit, offset=offset)
 
 
 @router.get("/voice/history/{gen_id}/audio")

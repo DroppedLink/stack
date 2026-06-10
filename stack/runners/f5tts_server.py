@@ -34,6 +34,15 @@ _pipeline = None
 _default_ref: str | None = None
 
 
+def _normalize_volume(audio: np.ndarray, target_rms: float = 0.1) -> np.ndarray:
+    """Apply RMS normalization to ensure consistent loudness across outputs."""
+    rms = np.sqrt(np.mean(audio ** 2))
+    if rms < 1e-6:
+        return audio  # near-silence, leave unchanged
+    gain = min(target_rms / rms, 10.0)  # cap at 10x to avoid extreme amplification
+    return audio * gain
+
+
 def _trim_hallucination(audio: np.ndarray, sr: int, gen_text: str) -> np.ndarray:
     """Trim hallucinated content after the main speech.
 
@@ -72,6 +81,42 @@ def _trim_hallucination(audio: np.ndarray, sr: int, gen_text: str) -> np.ndarray
     trim_point = min(int(max_before_trim * sr), len(audio))
     _tts_log.info("TRIM_FALLBACK %d -> %d samples for %d words", len(audio), trim_point, word_count)
     return audio[:trim_point]
+
+
+_DEFAULT_REF_TEXT = "Some call me nature, others call me mother nature."
+
+
+async def _transcribe_audio(audio_path: str) -> str:
+    """Transcribe audio using the Whisper STT service on port 8010."""
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            with open(audio_path, "rb") as f:
+                resp = await client.post(
+                    "http://localhost:8010/v1/audio/transcriptions",
+                    files={"file": (Path(audio_path).name, f)},
+                    data={"language": "en"},
+                )
+            resp.raise_for_status()
+            text = resp.json().get("text", "").strip()
+            if text:
+                _tts_log.info("AUTO-TRANSCRIBE ref_text=%r", text)
+            return text
+    except Exception as e:
+        logger.warning("Auto-transcription failed: %s", e)
+        _tts_log.info("AUTO-TRANSCRIBE failed: %s", e)
+        return ""
+
+
+async def _resolve_ref_text(ref_text: str, custom_audio_path: str | None) -> str:
+    """Resolve reference text: use provided text, auto-transcribe, or fall back to default."""
+    if ref_text:
+        return ref_text
+    if custom_audio_path:
+        transcribed = await _transcribe_audio(custom_audio_path)
+        if transcribed:
+            return transcribed
+    return _DEFAULT_REF_TEXT
 
 
 class SynthesizeRequest(BaseModel):
@@ -139,7 +184,7 @@ async def synthesize_simple(request: SynthesizeRequest):
         if not ref:
             return Response(content='{"error": "No reference audio available"}', status_code=503, media_type="application/json")
 
-        resolved_ref_text = request.ref_text or "The quick brown fox jumps over the lazy dog."
+        resolved_ref_text = await _resolve_ref_text(request.ref_text, ref_audio_path)
         _tts_log.info("INFER [speech] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
                      request.text, resolved_ref_text, ref, request.cfg_strength, request.nfe_step, request.speed)
         logger.info("INFER [speech] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
@@ -156,6 +201,7 @@ async def synthesize_simple(request: SynthesizeRequest):
             seed=request.seed,
             cross_fade_duration=request.cross_fade_duration,
         )
+        audio = _normalize_volume(audio)
         audio = _trim_hallucination(audio, sr, request.text)
         _tts_log.info("INFER [speech] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
         logger.info("INFER [speech] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
@@ -211,7 +257,7 @@ async def synthesize_upload(
         if not ref:
             return Response(content='{"error": "No reference audio available"}', status_code=503, media_type="application/json")
 
-        resolved_ref_text = ref_text or "The quick brown fox jumps over the lazy dog."
+        resolved_ref_text = await _resolve_ref_text(ref_text, ref_audio_path)
         _tts_log.info("INFER [upload] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
                      text, resolved_ref_text, ref, cfg_strength, nfe_step, speed)
         logger.info("INFER [upload] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
@@ -228,6 +274,7 @@ async def synthesize_upload(
             seed=seed_val,
             cross_fade_duration=cross_fade_duration,
         )
+        audio = _normalize_volume(audio)
         audio = _trim_hallucination(audio, sr, text)
         _tts_log.info("INFER [upload] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
         logger.info("INFER [upload] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
@@ -285,7 +332,7 @@ async def synthesize_stream(
         if not ref:
             return Response(content='{"error": "No reference audio available"}', status_code=503, media_type="application/json")
 
-        resolved_ref_text = ref_text or "The quick brown fox jumps over the lazy dog."
+        resolved_ref_text = await _resolve_ref_text(ref_text, ref_audio_path)
         _tts_log.info("INFER [stream] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
                      text, resolved_ref_text, ref, cfg_strength, nfe_step, speed)
         logger.info("INFER [stream] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
@@ -307,6 +354,7 @@ async def synthesize_stream(
                 cross_fade_duration=cross_fade_duration,
             ),
         )
+        audio = _normalize_volume(audio)
         audio = _trim_hallucination(audio, sr, text)
         _tts_log.info("INFER [stream] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
         logger.info("INFER [stream] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))

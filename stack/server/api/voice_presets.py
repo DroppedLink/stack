@@ -53,7 +53,7 @@ def _ambient_dir() -> Path:
 
 
 @router.get("/voice/presets")
-async def list_voice_presets(q: str = "", emotion: str = "", tag: str = ""):
+async def list_voice_presets(q: str = "", emotion: str = "", tag: str = "", limit: int = 50, offset: int = 0):
     manifest = _load_manifest()
     presets = manifest["presets"]
     if q:
@@ -63,7 +63,7 @@ async def list_voice_presets(q: str = "", emotion: str = "", tag: str = ""):
         presets = [p for p in presets if emotion.lower() in [e.lower() for e in p.get("emotions", [])]]
     if tag:
         presets = [p for p in presets if tag.lower() in [t.lower() for t in p.get("tags", [])]]
-    return presets
+    return presets[offset:offset + limit]
 
 
 @router.get("/voice/presets/{preset_id}/audio")

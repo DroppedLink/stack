@@ -2,7 +2,9 @@ import asyncio
 import base64
 import json
 import logging
+import subprocess
 import struct
+import time
 import uuid
 from pathlib import Path
 
@@ -17,6 +19,7 @@ from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.server.api.services import _get_service_endpoint
 from stack.server.api.voice_presets import _voices_dir, _load_preset_audio
+from stack.core.tts_cache import tts_cache
 
 # Re-export for backward compatibility (voice_api.py imports these)
 from stack.server.api.voice_batch import MAX_TEXT_SIZE  # noqa: F401
@@ -24,6 +27,10 @@ from stack.server.api.voice_batch import MAX_TEXT_SIZE  # noqa: F401
 MAX_AUDIO_SIZE = 50 * 1024 * 1024
 # Re-export MAX_TEXT_SIZE from voice_batch for backward compat
 # (voice_api.py imports it from here)
+
+# Re-export normalize_tts_text so voice_api.py can import it without circular deps
+from stack.server.api.voice_batch import normalize_tts_text  # noqa: F401, E402
+
 
 router = APIRouter()
 
@@ -254,7 +261,7 @@ async def voice_conversation(
         await _log_conversation(conversation_id, "tts_failed_start", start_time, transcription=transcription, llm_text=llm_text)
         raise HTTPException(503, "F5-TTS service failed to start")
 
-    tts_text = await _db.apply_pronunciations(llm_text)
+    tts_text = normalize_tts_text(await _db.apply_pronunciations(llm_text))
 
     voice_bytes = None
     voice_filename = "ref.wav"
@@ -379,7 +386,14 @@ async def synthesize_speech(
     cross_fade_duration: float = Form(default=0.15),
     ref_audio: UploadFile | None = File(default=None),
     preset_id: str = Form(default=""),
+    output_format: str = Form(default="wav"),
 ):
+    # Check cache first
+    cached = tts_cache.get(text, ref_text, speed, cfg_strength, nfe_step, preset_id, output_format)
+    if cached:
+        _logger.info("SYNTHESIZE CACHE HIT text=%r", text[:80])
+        return Response(content=cached[0], media_type=cached[1], headers={"X-Generation-Id": "cached"})
+
     # Auto-start F5-TTS if needed
     success, _was_running, err = await ensure_service_running(
         "f5-tts", _supervisor, _db, _config, _arbiter,
@@ -394,7 +408,13 @@ async def synthesize_speech(
     if len(text) > MAX_TEXT_SIZE:
         raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
 
-    text = await _db.apply_pronunciations(text)
+    text = normalize_tts_text(await _db.apply_pronunciations(text))
+
+    t0 = time.monotonic()
+
+    _logger.info("SYNTHESIZE text=%r ref_text=%r speed=%.1f cfg=%.1f nfe=%d preset=%s ref_audio=%s",
+                 text[:100], ref_text[:100] if ref_text else "", speed, cfg_strength, nfe_step,
+                 preset_id, ref_audio.filename if ref_audio else None)
 
     ref_audio_bytes_data = None
     ref_audio_filename = None
@@ -469,5 +489,36 @@ async def synthesize_speech(
         status="success",
         metadata={"duration": round(duration, 2), "preset_id": preset_id or None},
     )
+
+    # Audio format conversion (wav → mp3/ogg)
+    format_map = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
+    if output_format not in format_map:
+        raise HTTPException(422, f"Unsupported format '{output_format}'. Use: wav, mp3, ogg")
+
+    if output_format != "wav":
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-i", "pipe:0", "-f", output_format,
+                 "-codec:a", "libmp3lame" if output_format == "mp3" else "libvorbis",
+                 "-q:a", "4" if output_format == "mp3" else "",
+                 "pipe:1"],
+                input=audio_bytes,
+                capture_output=True,
+                timeout=15,
+            )
+            if proc.returncode != 0:
+                _logger.warning("ffmpeg conversion failed: %s", proc.stderr.decode()[:200])
+            else:
+                audio_bytes = proc.stdout
+                content_type = format_map[output_format]
+        except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+            _logger.warning("Audio conversion failed, returning WAV: %s", exc)
+
+    elapsed = round((time.monotonic() - t0) * 1000)
+    _logger.info("SYNTHESIZE text=%r elapsed=%dms", text[:100], elapsed)
+
+    # Cache only raw WAV — converted formats add variable overhead
+    if output_format == "wav":
+        tts_cache.put(text, ref_text, speed, cfg_strength, nfe_step, preset_id, output_format, audio_bytes, content_type)
 
     return Response(content=audio_bytes, media_type=content_type, headers={"X-Generation-Id": gen_id})

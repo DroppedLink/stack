@@ -200,6 +200,9 @@ class MusicConfig(BaseModel):
     bitrate: str = Field(default="320k", description="Output bitrate")
     lora_name: str = Field(default="", max_length=200, description="LoRA adapter name for style transfer")
     lora_strength: float = Field(default=1.0, ge=0.0, le=1.0, description="LoRA strength (0.0-1.0)")
+    seed: int | None = Field(default=None, ge=0, description="Random seed for deterministic generation (enables caching)")
+    fade_in: float = Field(default=0.0, ge=0.0, le=10.0, description="Fade-in duration in seconds")
+    fade_out: float = Field(default=0.0, ge=0.0, le=10.0, description="Fade-out duration in seconds")
 
 
 class LoRAModel(BaseModel):

@@ -29,8 +29,10 @@ from stack.server.api.voice_history import router as voice_history_router
 from stack.server.api.voice_batch import router as voice_batch_router
 from stack.server.api.voice_api import init_voice_api, router as voice_api_router
 from stack.server.api.music import router as music_router, init_music
+from stack.server.api.music_api import init_music_api, router as music_api_router
 from stack.server.api.templates import router as templates_router, init_templates
 from stack.server.api.conversations import router as conversations_router, init_conversations
+from stack.server.api.help import help_endpoint
 from stack.server.ws.handler import ConnectionManager, StateBroadcaster
 
 logger = logging.getLogger("stack")
@@ -116,6 +118,7 @@ async def lifespan(app: FastAPI):
     init_templates(db)
     init_conversations(db)
     init_voice_api(supervisor, db, _voices_dir(), config, arbiter)
+    init_music_api(supervisor, db, config, arbiter)
     init_auth(config.api_keys)
 
     app.state.arbiter = arbiter
@@ -131,7 +134,14 @@ async def lifespan(app: FastAPI):
 
     async def state_provider():
         status = await system_status()
-        return status.model_dump()
+        payload = status.model_dump()
+        # Include full model list so the frontend doesn't need to poll
+        try:
+            models = await db.list_models()
+            payload["models"] = [m.model_dump() for m in models]
+        except Exception:
+            pass
+        return payload
 
     await broadcaster.start(state_provider)
 
@@ -166,7 +176,7 @@ app.add_middleware(
     allow_origins=_cors_cfg.server.cors_origins,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
-    expose_headers=["X-Request-ID"],
+    expose_headers=["X-Request-ID", "X-Sample-Rate", "X-Duration"],
 )
 
 
@@ -183,6 +193,7 @@ app.include_router(voice_presets_router, prefix="/api/v1")
 app.include_router(voice_history_router, prefix="/api/v1")
 app.include_router(voice_batch_router, prefix="/api/v1")
 app.include_router(music_router, prefix="/api/v1")
+app.include_router(music_api_router)
 app.include_router(templates_router, prefix="/api/v1")
 app.include_router(conversations_router, prefix="/api/v1")
 app.include_router(voice_api_router)
@@ -278,6 +289,9 @@ async def healthz():
         media_type="application/json",
     )
 
+
+# Machine-readable help page for AI agents (must be before static mount)
+app.get("/help", include_in_schema=False)(help_endpoint)
 
 # Serve built frontend if it exists
 _web_dir = Path(__file__).resolve().parent / "web_static"

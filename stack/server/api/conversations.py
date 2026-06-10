@@ -27,8 +27,8 @@ class SaveMessageBody(BaseModel):
 
 
 @router.get("/conversations")
-async def list_conversations(category: str | None = Query(default=None)):
-    return await _db.list_conversations(category)
+async def list_conversations(category: str | None = Query(default=None), limit: int = 50, offset: int = 0):
+    return await _db.list_conversations(category, limit=limit, offset=offset)
 
 
 @router.post("/conversations", status_code=201)

@@ -5,6 +5,7 @@ export function HelpLLM({ onBack }: { onBack: () => void }) {
     <div className="mx-auto max-w-4xl space-y-10">
       <BackHeader onBack={onBack} title="LLM Services" sub="vLLM Backend" />
       <Intro />
+      <ProxyRoutes />
       <Lifecycle />
       <OpenAiApi />
       <Streaming />
@@ -88,6 +89,41 @@ function Intro() {
         </div>
       </div>
     </div>
+  );
+}
+
+function ProxyRoutes() {
+  return (
+    <>
+      <SectionTitle>Stack LLM Proxy</SectionTitle>
+      <p className="text-sm text-gray-400">
+        Stack proxies LLM requests through its own API, so you don't need to know the vLLM port.
+        These routes forward to the LLM service on port 8000 and support streaming.
+      </p>
+      <div className="space-y-1 mt-3">
+        <Endpoint method="POST" path="/api/v1/llm/v1/chat/completions" desc="Standard chat completion (proxied)" />
+        <Endpoint method="POST" path="/api/v1/llm/v1/thinking/chat/completions" desc="Thinking mode — extended reasoning" />
+        <Endpoint method="POST" path="/api/v1/llm/v1/fast/chat/completions" desc="Fast mode — quick responses" />
+        <Endpoint method="POST" path="/api/v1/llm/v1/completions" desc="Text completion (proxied)" />
+        <Endpoint method="GET" path="/api/v1/llm/v1/models" desc="List available LLM models" />
+      </div>
+      <Code>{`# Via Stack proxy (no need to know the vLLM port)
+curl -X POST ${BASE}/api/v1/llm/v1/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "model": "qwen3-32b-q4",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "stream": true
+  }'
+
+# Thinking mode for complex reasoning
+curl -X POST ${BASE}/api/v1/llm/v1/thinking/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "model": "qwen3-32b-q4",
+    "messages": [{"role": "user", "content": "Solve this step by step..."}]
+  }'`}</Code>
+    </>
   );
 }
 

@@ -78,8 +78,8 @@ class Database:
         row = await cursor.fetchone()
         return self._row_to_model(row) if row else None
 
-    async def list_models(self) -> list[ModelInfo]:
-        cursor = await self._conn.execute("SELECT * FROM models ORDER BY name")
+    async def list_models(self, limit: int = 200, offset: int = 0) -> list[ModelInfo]:
+        cursor = await self._conn.execute("SELECT * FROM models ORDER BY name LIMIT ? OFFSET ?", (limit, offset))
         rows = await cursor.fetchall()
         return [self._row_to_model(row) for row in rows]
 
@@ -148,11 +148,11 @@ class Database:
         await self._conn.commit()
         return record
 
-    async def list_generations(self, starred_only: bool = False) -> list[GenerationRecord]:
-        q = "SELECT * FROM generation_history ORDER BY created_at DESC"
-        if starred_only:
-            q = "SELECT * FROM generation_history WHERE starred = 1 ORDER BY created_at DESC"
-        cursor = await self._conn.execute(q)
+    async def list_generations(self, starred_only: bool = False, limit: int = 50, offset: int = 0) -> list[GenerationRecord]:
+        base = "SELECT * FROM generation_history"
+        where = " WHERE starred = 1" if starred_only else ""
+        q = f"{base}{where} ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        cursor = await self._conn.execute(q, (limit, offset))
         rows = await cursor.fetchall()
         return [self._row_to_generation(r) for r in rows]
 
@@ -224,9 +224,9 @@ class Database:
         await self._conn.commit()
         return entry
 
-    async def list_pronunciations(self) -> list[PronunciationEntry]:
+    async def list_pronunciations(self, limit: int = 50, offset: int = 0) -> list[PronunciationEntry]:
         cursor = await self._conn.execute(
-            "SELECT * FROM pronunciation_dict ORDER BY word"
+            "SELECT * FROM pronunciation_dict ORDER BY word LIMIT ? OFFSET ?", (limit, offset)
         )
         rows = await cursor.fetchall()
         return [self._row_to_pronunciation(r) for r in rows]
@@ -301,8 +301,8 @@ class Database:
         await self._conn.commit()
         return {"id": track_id, "name": name, "category": category, "file_path": file_path, "duration_seconds": duration_seconds, "volume": 0.3}
 
-    async def list_ambient_tracks(self) -> list[dict]:
-        cursor = await self._conn.execute("SELECT * FROM ambient_tracks ORDER BY name")
+    async def list_ambient_tracks(self, limit: int = 50, offset: int = 0) -> list[dict]:
+        cursor = await self._conn.execute("SELECT * FROM ambient_tracks ORDER BY name LIMIT ? OFFSET ?", (limit, offset))
         rows = await cursor.fetchall()
         return [
             {"id": r["id"], "name": r["name"], "category": r["category"] or "",
@@ -341,9 +341,9 @@ class Database:
         await self._conn.commit()
         return MusicPreset(id=preset_id, name=name, config=config, created_at=now, updated_at=now)
 
-    async def list_music_presets(self) -> list["MusicPreset"]:
+    async def list_music_presets(self, limit: int = 50, offset: int = 0) -> list["MusicPreset"]:
         from stack.models import MusicPreset, MusicConfig
-        cursor = await self._conn.execute("SELECT * FROM music_presets ORDER BY name")
+        cursor = await self._conn.execute("SELECT * FROM music_presets ORDER BY name LIMIT ? OFFSET ?", (limit, offset))
         rows = await cursor.fetchall()
         return [self._row_to_music_preset(r) for r in rows]
 
@@ -476,9 +476,11 @@ class Database:
             )
         await self._conn.commit()
 
-    async def list_music_generations(self, starred_only: bool = False) -> list["MusicGeneration"]:
-        q = "SELECT * FROM music_history WHERE starred = 1 ORDER BY created_at DESC" if starred_only else "SELECT * FROM music_history ORDER BY created_at DESC"
-        cursor = await self._conn.execute(q)
+    async def list_music_generations(self, starred_only: bool = False, limit: int = 50, offset: int = 0) -> list["MusicGeneration"]:
+        base = "SELECT * FROM music_history"
+        where = " WHERE starred = 1" if starred_only else ""
+        q = f"{base}{where} ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        cursor = await self._conn.execute(q, (limit, offset))
         rows = await cursor.fetchall()
         return [self._row_to_music_generation(r) for r in rows]
 
@@ -627,15 +629,16 @@ class Database:
             "usage_count": 0, "pinned": False,
         }
 
-    async def get_templates(self, category: str | None = None) -> list[dict]:
+    async def get_templates(self, category: str | None = None, limit: int = 50, offset: int = 0) -> list[dict]:
         if category:
             cursor = await self._conn.execute(
-                "SELECT * FROM templates WHERE category = ? ORDER BY pinned DESC, usage_count DESC, name",
-                (category,),
+                "SELECT * FROM templates WHERE category = ? ORDER BY pinned DESC, usage_count DESC, name LIMIT ? OFFSET ?",
+                (category, limit, offset),
             )
         else:
             cursor = await self._conn.execute(
-                "SELECT * FROM templates ORDER BY pinned DESC, usage_count DESC, name"
+                "SELECT * FROM templates ORDER BY pinned DESC, usage_count DESC, name LIMIT ? OFFSET ?",
+                (limit, offset),
             )
         rows = await cursor.fetchall()
         return [self._row_to_template(r) for r in rows]
@@ -725,15 +728,16 @@ class Database:
             "created_at": now, "updated_at": now, "messages": [],
         }
 
-    async def list_conversations(self, category: str | None = None) -> list[dict]:
+    async def list_conversations(self, category: str | None = None, limit: int = 50, offset: int = 0) -> list[dict]:
         if category:
             cursor = await self._conn.execute(
-                "SELECT * FROM conversations WHERE category = ? ORDER BY updated_at DESC",
-                (category,),
+                "SELECT * FROM conversations WHERE category = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+                (category, limit, offset),
             )
         else:
             cursor = await self._conn.execute(
-                "SELECT * FROM conversations ORDER BY updated_at DESC"
+                "SELECT * FROM conversations ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+                (limit, offset),
             )
         rows = await cursor.fetchall()
         return [

@@ -1,12 +1,42 @@
 import asyncio
 import json
 import logging
+import re
 import uuid
+from typing import Optional
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel
+
+from stack.core.tts_normalizer import normalize_for_tts
+
+# Hyphens between word characters cause F5-TTS to insert awkward pauses.
+# e.g. "hub-and-spoke" → "hub and spoke", but em dashes " — " are left alone.
+_INLINE_HYPHEN_RE = re.compile(r"(?<=\w)-(?=\w)")
+
+
+def normalize_tts_text(text: str) -> str:
+    """Normalize text for TTS synthesis (abbreviation/number expansion, hyphen removal, etc.)."""
+    text = normalize_for_tts(text)
+    return _INLINE_HYPHEN_RE.sub(" ", text)
+
+
+# --- Pronunciation Dictionary Models ---
+
+
+class PronunciationCreate(BaseModel):
+    word: str
+    replacement: str
+    description: str = ""
+
+
+class PronunciationUpdate(BaseModel):
+    word: Optional[str] = None
+    replacement: Optional[str] = None
+    description: Optional[str] = None
 
 from stack.config import StackConfig
 from stack.core.arbiter import Arbiter
@@ -56,16 +86,28 @@ def init_voice_batch(supervisor: Supervisor, config: StackConfig, db: Database, 
 
 
 @router.get("/voice/pronunciations")
-async def list_pronunciations():
-    return await _db.list_pronunciations()
+async def list_pronunciations(limit: int = 50, offset: int = 0):
+    return await _db.list_pronunciations(limit=limit, offset=offset)
 
 
 @router.post("/voice/pronunciations")
-async def add_pronunciation(
-    word: str = Form(...),
-    replacement: str = Form(...),
-    description: str = Form(default=""),
-):
+async def add_pronunciation(request: Request):
+    # Accept both JSON and form data
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        body = await request.json()
+        word = body.get("word")
+        replacement = body.get("replacement")
+        description = body.get("description", "")
+    else:
+        form = await request.form()
+        word = form.get("word")
+        replacement = form.get("replacement")
+        description = form.get("description", "")
+
+    if not word or not replacement:
+        raise HTTPException(422, "Fields 'word' and 'replacement' are required")
+
     try:
         entry = await _db.add_pronunciation(word, replacement, description)
     except Exception:
@@ -74,15 +116,23 @@ async def add_pronunciation(
 
 
 @router.patch("/voice/pronunciations/{entry_id}")
-async def update_pronunciation(
-    entry_id: str,
-    word: str | None = Form(default=None),
-    replacement: str | None = Form(default=None),
-    description: str | None = Form(default=None),
-):
+async def update_pronunciation(entry_id: str, request: Request):
     entry = await _db.get_pronunciation(entry_id)
     if not entry:
         raise HTTPException(404, f"Entry '{entry_id}' not found")
+
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        body = await request.json()
+        word = body.get("word")
+        replacement = body.get("replacement")
+        description = body.get("description")
+    else:
+        form = await request.form()
+        word = form.get("word")
+        replacement = form.get("replacement")
+        description = form.get("description")
+
     try:
         await _db.update_pronunciation(entry_id, word=word, replacement=replacement, description=description)
     except Exception:
@@ -183,7 +233,7 @@ async def synthesize_markup(req: MarkupSynthesizeRequest):
     if len(req.text) > MAX_TEXT_SIZE:
         raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
 
-    text = await _db.apply_pronunciations(req.text)
+    text = normalize_tts_text(await _db.apply_pronunciations(req.text))
     segments = parse_markup(text)
 
     ref_text = req.ref_text
@@ -289,7 +339,7 @@ async def synthesize_dialogue(req: DialogueRequest):
 
     async with httpx.AsyncClient(timeout=120) as client:
         for line in lines:
-            text = await _db.apply_pronunciations(line.text)
+            text = normalize_tts_text(await _db.apply_pronunciations(line.text))
             preset_id = req.speaker_presets.get(line.speaker, "")
             ref_text = ""
             ref_audio_bytes = None
@@ -369,8 +419,8 @@ async def compare_generate(preset_id: str, text: str = Form(...), speed: float =
 
 
 @router.get("/voice/ambient")
-async def list_ambient_tracks():
-    return await _db.list_ambient_tracks()
+async def list_ambient_tracks(limit: int = 50, offset: int = 0):
+    return await _db.list_ambient_tracks(limit=limit, offset=offset)
 
 
 @router.post("/voice/ambient")
@@ -477,7 +527,7 @@ async def synthesize_stream(
     if len(text) > MAX_TEXT_SIZE:
         raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
 
-    text = await _db.apply_pronunciations(text)
+    text = normalize_tts_text(await _db.apply_pronunciations(text))
 
     ref_audio_bytes = None
     ref_audio_filename = "ref.wav"
@@ -550,7 +600,7 @@ async def ws_tts_stream(ws: WebSocket):
                     await ws.send_json({"type": "error", "message": "TTS service failed to start"})
                     continue
 
-            text = await _db.apply_pronunciations(text)
+            text = normalize_tts_text(await _db.apply_pronunciations(text))
             preset_id = msg.get("preset_id", "")
             ref_text = msg.get("ref_text", "")
             ref_audio_bytes = None

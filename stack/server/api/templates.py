@@ -16,8 +16,8 @@ def init_templates(db: Database):
 
 
 @router.get("/templates")
-async def list_templates(category: str | None = Query(default=None)):
-    return await _db.get_templates(category)
+async def list_templates(category: str | None = Query(default=None), limit: int = 50, offset: int = 0):
+    return await _db.get_templates(category, limit=limit, offset=offset)
 
 
 @router.post("/templates", status_code=201)
