@@ -15,6 +15,7 @@ const VoiceStudio = lazy(() => import('./views/VoiceStudio').then(m => ({ defaul
 const MusicStudio = lazy(() => import('./views/MusicStudio').then(m => ({ default: m.MusicStudio })));
 const MusicWizard = lazy(() => import('./views/MusicWizard').then(m => ({ default: m.MusicWizard })));
 const ImageStudio = lazy(() => import('./views/ImageStudio').then(m => ({ default: m.ImageStudio })));
+const ImageWizard = lazy(() => import('./views/ImageWizard').then(m => ({ default: m.ImageWizard })));
 const HelpHub = lazy(() => import('./views/HelpHub').then(m => ({ default: m.HelpHub })));
 const ChatView = lazy(() => import('./views/ChatView').then(m => ({ default: m.ChatView })));
 const VoiceChatView = lazy(() => import('./views/VoiceChatView').then(m => ({ default: m.VoiceChatView })));
@@ -46,6 +47,7 @@ function AppContent() {
   const [modelsLoading, setModelsLoading] = useState(true);
   const [selectedModel, setSelectedModel] = useState<ModelInfo | null>(null);
   const [manualMode, setManualMode] = useState(false);
+  const [imageManualMode, setImageManualMode] = useState(false);
   const [applyTemplate, setApplyTemplate] = useState<{category: string; config: Record<string, unknown>} | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const { status, connectionState } = useWebSocket('/ws');
@@ -218,11 +220,23 @@ function AppContent() {
           </ErrorBoundary>
         ) : view === 'image' ? (
           <ErrorBoundary>
-            <ImageStudio
-              imageModelRunning={models.some((m) => m.type === 'image_gen' && m.status === 'running')}
-              imageModelId={models.find((m) => m.type === 'image_gen' && m.status === 'running')?.id ?? ''}
-              onStart={handleStart}
-            />
+            {imageManualMode ? (
+              <ImageStudio
+                imageModelRunning={models.some((m) => m.type === 'image_gen' && m.status === 'running')}
+                imageModelId={models.find((m) => m.type === 'image_gen' && m.status === 'running')?.id ?? ''}
+                onStart={handleStart}
+              />
+            ) : (
+              <ImageWizard
+                imageModelRunning={models.some((m) => m.type === 'image_gen' && m.status === 'running')}
+                imageModelId={models.find((m) => m.type === 'image_gen' && m.status === 'running')?.id ?? ''}
+                imageModelName={models.find((m) => m.type === 'image_gen' && m.status === 'running')?.name ?? ''}
+                onStart={handleStart}
+                onAdvancedMode={() => setImageManualMode(true)}
+                applyTemplate={view === 'image' ? applyTemplate : null}
+                onTemplateApplied={() => setApplyTemplate(null)}
+              />
+            )}
           </ErrorBoundary>
         ) : view === 'chat' ? (
           <ErrorBoundary>
@@ -268,6 +282,14 @@ function AppContent() {
         <button
           onClick={() => setManualMode(false)}
           className="fixed bottom-6 right-6 z-50 rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white shadow-lg hover:bg-violet-500 transition-colors"
+        >
+          Wizard Mode
+        </button>
+      )}
+      {imageManualMode && view === 'image' && (
+        <button
+          onClick={() => setImageManualMode(false)}
+          className="fixed bottom-6 right-6 z-50 rounded-lg bg-pink-600 px-4 py-2 text-sm font-medium text-white shadow-lg hover:bg-pink-500 transition-colors"
         >
           Wizard Mode
         </button>

@@ -10,7 +10,6 @@ memory:
 registry:
   watched_paths:
     - /home/swhite/models/llm
-    - /home/swhite/models/image
     - /home/swhite/models/voice
     - /home/swhite/models/multimodal
   scan_interval_s: 60
