@@ -278,7 +278,6 @@ async def generate_image(data: ImageGenerateRequest):
             num_inference_steps=config.num_inference_steps,
             guidance_scale=config.guidance_scale,
             seed=config.seed,
-            num_images=config.num_images,
             lora_name=config.lora_name,
             lora_strength=config.lora_strength,
         )

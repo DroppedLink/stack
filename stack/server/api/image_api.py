@@ -161,7 +161,6 @@ async def external_generate(req: ExternalGenerateRequest):
             num_inference_steps=req.config.num_inference_steps,
             guidance_scale=req.config.guidance_scale,
             seed=req.config.seed,
-            num_images=req.config.num_images,
             lora_name=req.config.lora_name,
             lora_strength=req.config.lora_strength,
         )
