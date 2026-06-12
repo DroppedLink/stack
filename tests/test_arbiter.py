@@ -1,3 +1,4 @@
+import pytest
 from stack.config import StackConfig
 from stack.core.arbiter import Arbiter
 from stack.models import Backend, ModelInfo, ModelType
@@ -13,28 +14,31 @@ def test_usable_pool():
     assert arbiter.usable_pool == 118 * GB
 
 
-def test_can_fit_when_empty():
+@pytest.mark.asyncio
+async def test_can_fit_when_empty():
     cfg = StackConfig()
     arbiter = Arbiter(cfg)
     arbiter._cached_meminfo = {"MemTotal": 128 * GB, "MemAvailable": 100 * GB}
-    assert arbiter.can_fit(50 * GB)
-    assert not arbiter.can_fit(200 * GB)
+    assert await arbiter.can_fit(50 * GB)
+    assert not await arbiter.can_fit(200 * GB)
 
 
-def test_reserve_reduces_free():
+@pytest.mark.asyncio
+async def test_reserve_reduces_free():
     cfg = StackConfig()
     arbiter = Arbiter(cfg)
     arbiter._cached_meminfo = {"MemTotal": 128 * GB, "MemAvailable": 100 * GB}
-    arbiter.reserve("m1", 20 * GB, 5)
+    await arbiter.reserve("m1", 20 * GB, 5)
     assert arbiter.free_for_models == 98 * GB
 
 
-def test_release_restores_free():
+@pytest.mark.asyncio
+async def test_release_restores_free():
     cfg = StackConfig()
     arbiter = Arbiter(cfg)
     arbiter._cached_meminfo = {"MemTotal": 128 * GB, "MemAvailable": 100 * GB}
-    arbiter.reserve("m1", 20 * GB, 5)
-    arbiter.release("m1")
+    await arbiter.reserve("m1", 20 * GB, 5)
+    await arbiter.release("m1")
     assert arbiter.free_for_models == 118 * GB
 
 
@@ -53,11 +57,12 @@ def test_evaluate_feasible():
     assert result["available_memory_gb"] == 118.0
 
 
-def test_evaluate_not_feasible_with_conflicts():
+@pytest.mark.asyncio
+async def test_evaluate_not_feasible_with_conflicts():
     cfg = StackConfig()
     arbiter = Arbiter(cfg)
     arbiter._cached_meminfo = {"MemTotal": 128 * GB, "MemAvailable": 100 * GB}
-    arbiter.reserve("big-llm", 100 * GB, 5)
+    await arbiter.reserve("big-llm", 100 * GB, 5)
 
     model = ModelInfo(
         id="image-model", name="Image", type=ModelType.IMAGE_GEN,
@@ -69,11 +74,12 @@ def test_evaluate_not_feasible_with_conflicts():
     assert result["conflicts"][0].model_id == "big-llm"
 
 
-def test_evaluate_alternatives():
+@pytest.mark.asyncio
+async def test_evaluate_alternatives():
     cfg = StackConfig()
     arbiter = Arbiter(cfg)
     arbiter._cached_meminfo = {"MemTotal": 128 * GB, "MemAvailable": 100 * GB}
-    arbiter.reserve("big-llm", 100 * GB, 5)
+    await arbiter.reserve("big-llm", 100 * GB, 5)
 
     requested = ModelInfo(
         id="flux-dev-fp16", name="Flux Dev FP16", type=ModelType.IMAGE_GEN,
@@ -88,11 +94,12 @@ def test_evaluate_alternatives():
     assert result["alternatives"][0]["model_id"] == "flux-dev-fp8"
 
 
-def test_memory_state():
+@pytest.mark.asyncio
+async def test_memory_state():
     cfg = StackConfig()
     arbiter = Arbiter(cfg)
     arbiter._cached_meminfo = {"MemTotal": 128 * GB, "MemAvailable": 100 * GB}
-    arbiter.reserve("m1", 20 * GB, 5)
+    await arbiter.reserve("m1", 20 * GB, 5)
 
     state = arbiter.get_memory_state()
     assert state.total_gb == 128.0

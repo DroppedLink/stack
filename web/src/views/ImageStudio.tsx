@@ -5,22 +5,24 @@ import { ImageConfigCard } from '../components/ImageConfigCard';
 import { ImageGallery } from '../components/ImageGallery';
 import type { ImageConfig, ImageGeneration, ImagePreset } from '../types';
 
-type Tab = 'generate' | 'gallery' | 'presets';
+type Tab = 'generate' | 'gallery' | 'presets' | 'scheduled';
 
 interface Props {
   imageModelRunning: boolean;
   imageModelId: string;
   onStart: (id: string) => void;
+  initialConfig?: ImageConfig | null;
+  onConfigConsumed?: () => void;
 }
 
-export function ImageStudio({ imageModelRunning, imageModelId, onStart }: Props) {
+export function ImageStudio({ imageModelRunning, imageModelId, onStart, initialConfig, onConfigConsumed }: Props) {
   const [tab, setTab] = useState<Tab>('generate');
   const [starting, setStarting] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [generationId, setGenerationId] = useState<string | null>(null);
   const [generation, setGeneration] = useState<ImageGeneration | null>(null);
   const [galleryRefresh, setGalleryRefresh] = useState(0);
-  const [initialConfig, setInitialConfig] = useState<ImageConfig | null>(null);
+  const [wizardConfig, setWizardConfig] = useState<ImageConfig | null>(initialConfig || null);
   const pollRef = useRef<ReturnType<typeof setInterval>>();
   const { addToast } = useToast();
 
@@ -48,6 +50,13 @@ export function ImageStudio({ imageModelRunning, imageModelId, onStart }: Props)
 
     return () => clearInterval(pollRef.current);
   }, [generationId, generating]);
+
+  // Switch to generate tab when wizard config is provided
+  useEffect(() => {
+    if (wizardConfig) {
+      setTab('generate');
+    }
+  }, [wizardConfig]);
 
   async function handleStart() {
     setStarting(true);
@@ -113,7 +122,7 @@ export function ImageStudio({ imageModelRunning, imageModelId, onStart }: Props)
   }
 
   function handleLoadConfig(config: ImageConfig) {
-    setInitialConfig(config);
+    setWizardConfig(config);
     setTab('generate');
   }
 
@@ -161,6 +170,12 @@ export function ImageStudio({ imageModelRunning, imageModelId, onStart }: Props)
             >
               Presets
             </button>
+            <button
+              onClick={() => setTab('scheduled')}
+              className={`px-3 py-1 text-xs transition-colors ${tab === 'scheduled' ? 'bg-gray-100 dark:bg-gray-800 text-pink-700 dark:text-pink-300' : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'}`}
+            >
+              Scheduled
+            </button>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -179,12 +194,17 @@ export function ImageStudio({ imageModelRunning, imageModelId, onStart }: Props)
               onGenerate={handleGenerate}
               onBatchGenerate={handleBatchGenerate}
               onSchedule={handleSchedule}
-              initialConfig={initialConfig}
-              onConfigConsumed={() => setInitialConfig(null)}
+              initialConfig={wizardConfig}
+              onConfigConsumed={() => {
+                setWizardConfig(null);
+                onConfigConsumed?.();
+              }}
             />
           </div>
         ) : tab === 'gallery' ? (
           <ImageGallery refreshTrigger={galleryRefresh} />
+        ) : tab === 'scheduled' ? (
+          <ScheduledTab />
         ) : (
           <ImagePresetsTab onLoadConfig={handleLoadConfig} />
         )}
@@ -303,6 +323,142 @@ function ImagePresetsTab({ onLoadConfig }: { onLoadConfig: (config: ImageConfig)
                       className="rounded bg-gray-100 dark:bg-gray-700 px-1.5 py-0.5 text-[9px] text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400"
                     >
                       Del
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ScheduledTab() {
+  const [scheduled, setScheduled] = useState<ImageGeneration[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const { addToast } = useToast();
+
+  useEffect(() => {
+    loadScheduled();
+    // Refresh every 10 seconds to update countdowns
+    const interval = setInterval(loadScheduled, 10000);
+    return () => clearInterval(interval);
+  }, []);
+
+  async function loadScheduled() {
+    try {
+      const result = await api.listImageHistory({ status: 'scheduled' });
+      setScheduled(result);
+    } catch {
+      // Ignore errors
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function cancelScheduled(id: string) {
+    try {
+      await api.deleteImageHistory(id);
+      setConfirmDelete(null);
+      loadScheduled();
+      addToast('Scheduled generation cancelled', 'success');
+    } catch (e: any) {
+      addToast(e?.detail || 'Failed to cancel', 'error');
+    }
+  }
+
+  function getCountdown(scheduledFor: string | null): string {
+    if (!scheduledFor) return '—';
+    try {
+      const now = new Date();
+      const target = new Date(scheduledFor);
+      const diffMs = target.getTime() - now.getTime();
+
+      if (diffMs < 0) return 'Due now';
+      if (diffMs < 60000) return `${Math.floor(diffMs / 1000)}s`;
+      if (diffMs < 3600000) return `${Math.floor(diffMs / 60000)}m`;
+      if (diffMs < 86400000) return `${Math.floor(diffMs / 3600000)}h`;
+      return `${Math.floor(diffMs / 86400000)}d`;
+    } catch {
+      return '—';
+    }
+  }
+
+  function getFullTime(scheduledFor: string | null): string {
+    if (!scheduledFor) return '—';
+    try {
+      return new Date(scheduledFor).toLocaleString();
+    } catch {
+      return '—';
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="flex h-full items-center justify-center">
+        <span className="text-xs text-gray-400 dark:text-gray-600">Loading...</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-auto max-w-2xl p-4 space-y-3">
+      <h3 className="text-sm font-medium text-gray-700 dark:text-gray-300">
+        Scheduled Generations ({scheduled.length})
+      </h3>
+
+      {scheduled.length === 0 ? (
+        <div className="flex flex-col items-center justify-center py-12 text-gray-400 dark:text-gray-600 text-sm">
+          <p>No scheduled generations.</p>
+          <p className="text-xs mt-1">Schedule an image from the Generate tab to see it here.</p>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {scheduled.map((gen) => (
+            <div
+              key={gen.id}
+              className="group relative rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-3 hover:border-gray-300 dark:hover:border-gray-700 transition-colors"
+            >
+              {confirmDelete === gen.id ? (
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-red-500">Cancel scheduled generation?</span>
+                  <button onClick={() => cancelScheduled(gen.id)} className="text-xs text-red-500 hover:text-red-400 font-medium">
+                    Yes
+                  </button>
+                  <button onClick={() => setConfirmDelete(null)} className="text-xs text-gray-400 hover:text-gray-300">
+                    No
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="text-xs font-medium text-gray-800 dark:text-gray-200">
+                    {gen.config.prompt || '(no prompt)'}
+                  </div>
+                  <div className="text-[10px] text-gray-400 dark:text-gray-500 mt-0.5">
+                    {gen.config.width}x{gen.config.height} · {gen.config.num_inference_steps} steps · {gen.config.num_images} image{gen.config.num_images > 1 ? 's' : ''}
+                  </div>
+                  <div className="flex items-center justify-between mt-2">
+                    <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1">
+                        <svg className="h-3 w-3 text-pink-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        </svg>
+                        <span className="text-[10px] text-pink-600 dark:text-pink-400 font-medium">
+                          {getCountdown(gen.scheduled_for)}
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-gray-400 dark:text-gray-600">
+                        {getFullTime(gen.scheduled_for)}
+                      </span>
+                    </div>
+                    <button
+                      onClick={() => setConfirmDelete(gen.id)}
+                      className="rounded px-1.5 py-0.5 text-[10px] text-gray-400 dark:text-gray-500 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                    >
+                      Cancel
                     </button>
                   </div>
                 </>

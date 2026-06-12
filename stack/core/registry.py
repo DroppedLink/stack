@@ -12,13 +12,144 @@ class Registry:
         self.config = config
         self.db = db
 
+    @staticmethod
+    def _validate_model_path(path: Path, allowed_base: Path | None = None) -> Path:
+        """Validate that a model path is safe and within allowed directories.
+
+        Args:
+            path: The path to validate
+            allowed_base: Optional base directory. If None, only checks for
+                          obvious path traversal patterns.
+
+        Returns:
+            The resolved, normalized path.
+
+        Raises:
+            ValueError: If path traversal is detected or path is outside allowed base.
+        """
+        try:
+            resolved = path.resolve()
+        except OSError as e:
+            raise ValueError(f"Invalid path: {e}")
+
+        # Check for path traversal using .. components
+        # Path.resolve() already normalizes, but we check the original for explicit attempts
+        path_parts = path.as_posix().split('/')
+        if '..' in path_parts:
+            raise ValueError(
+                f"Path traversal detected: path contains '..' component"
+            )
+
+        # If an allowed base is specified, ensure the path is within it
+        if allowed_base is not None:
+            try:
+                base_resolved = allowed_base.resolve()
+            except OSError as e:
+                raise ValueError(f"Invalid base directory: {e}")
+
+            if not resolved.is_relative_to(base_resolved):
+                raise ValueError(
+                    f"Path '{resolved}' is outside allowed base directory '{base_resolved}'"
+                )
+
+        return resolved
+
+    def _builtin_model_dirs(self) -> set[str]:
+        """Return the set of filesystem directories used by builtin services.
+
+        Models discovered in these directories should be skipped to avoid
+        duplicating the builtin service entry.
+        """
+        from stack.runners.diffusers_server import _resolve_model_path as _resolve_diffusers
+        dirs: set[str] = set()
+        for svc in self.config.builtin_services:
+            # Resolve the model_name the same way the runner would
+            model_dir = self._resolve_builtin_model_dir(svc)
+            if model_dir:
+                dirs.add(model_dir)
+        return dirs
+
+    @staticmethod
+    def _resolve_builtin_model_dir(svc) -> str | None:
+        """Resolve a builtin service's model_name to the on-disk directory it uses."""
+        from pathlib import Path as _P
+        name = svc.model_name
+        if not name:
+            return None
+        if _P(name).is_dir():
+            return str(_P(name).resolve())
+        # Search the same directories runners use
+        for search_dir in [_P.home() / "models" / sub for sub in ("image", "multimodal", "voice", "llm", "models")]:
+            if not search_dir.is_dir():
+                continue
+            candidate = search_dir / name
+            if candidate.is_dir():
+                return str(candidate.resolve())
+        return None
+
     async def scan_all(self) -> list[ModelInfo]:
+        """Scan all watched paths and return discovered models.
+        
+        Continues scanning other paths even if individual directories fail.
+        Returns all successfully discovered models.
+        """
+        import logging
+        logger = logging.getLogger(__name__)
+        
+        skip_dirs = self._builtin_model_dirs()
         discovered = []
+        
+        # Track scan results for better error reporting
+        successful_paths = []
+        failed_paths = []
+        
         for path_str in self.config.registry.watched_paths:
             path = Path(path_str)
-            if not path.exists():
+            
+            # Validate path to prevent traversal attacks
+            try:
+                # Use home/models as the default allowed base for security
+                default_base = Path.home() / "models"
+                if path.exists() and str(path).startswith(str(default_base)):
+                    validated = self._validate_model_path(path, default_base)
+                else:
+                    # For paths outside default base, still validate against traversal
+                    validated = self._validate_model_path(path, allowed_base=None)
+                path = validated
+            except ValueError as e:
+                failed_paths.append((path_str, f"Path validation failed: {e}"))
+                logger.warning(f"Path validation failed for '{path_str}': {e}")
                 continue
-            discovered.extend(self._scan_directory(path))
+            
+            if not path.exists():
+                logger.debug(f"Registry path does not exist: {path_str}")
+                continue
+            
+            try:
+                models_from_path = self._scan_directory(path, skip_dirs)
+                discovered.extend(models_from_path)
+                successful_paths.append(str(path))
+                logger.debug(f"Scanned {path}: found {len(models_from_path)} models")
+            except PermissionError as e:
+                failed_paths.append((str(path), f"Permission denied: {e}"))
+                logger.warning(f"Permission denied scanning {path}: {e}")
+            except OSError as e:
+                failed_paths.append((str(path), f"OS error: {e}"))
+                logger.warning(f"OS error scanning {path}: {e}")
+            except Exception as e:
+                failed_paths.append((str(path), f"Unexpected error: {e}"))
+                logger.exception(f"Unexpected error scanning {path}: {e}")
+        
+        if failed_paths:
+            logger.warning(
+                f"Registry scan completed with {len(failed_paths)} path(s) failed: "
+                f"{[p for p, _ in failed_paths]}"
+            )
+        
+        logger.info(
+            f"Registry scan: {len(successful_paths)} path(s) succeeded, "
+            f"{len(failed_paths)} failed, {len(discovered)} models discovered"
+        )
 
         for model in discovered:
             existing = await self.db.get_model(model.id)
@@ -29,9 +160,10 @@ class Registry:
 
         return discovered
 
-    def _scan_directory(self, path: Path) -> list[ModelInfo]:
+    def _scan_directory(self, path: Path, skip_dirs: set[str] | None = None) -> list[ModelInfo]:
         if not path.is_dir():
             return []
+        skip = skip_dirs or set()
         models = []
         for entry in sorted(path.iterdir()):
             if entry.is_file():
@@ -39,6 +171,13 @@ class Registry:
                 if model:
                     models.append(model)
             elif entry.is_dir():
+                # Skip directories that are already managed by a builtin service
+                try:
+                    resolved = str(entry.resolve())
+                except OSError:
+                    resolved = str(entry)
+                if resolved in skip:
+                    continue
                 files = list(entry.iterdir())
                 model = self._detect_model(entry, files)
                 if model:

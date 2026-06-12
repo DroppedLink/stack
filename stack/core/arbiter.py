@@ -22,6 +22,7 @@ class Arbiter:
         self.budgets: dict[str, BudgetEntry] = {}
         self._cached_meminfo: dict[str, int] = {}
         self._task: asyncio.Task | None = None
+        self._lock = asyncio.Lock()
 
     async def start(self):
         self._cached_meminfo = self._read_meminfo()
@@ -85,8 +86,9 @@ class Arbiter:
             usable_pool_gb=round(self.usable_pool / GB, 1),
         )
 
-    def can_fit(self, required_bytes: int) -> bool:
-        return required_bytes <= self.free_for_models
+    async def can_fit(self, required_bytes: int) -> bool:
+        async with self._lock:
+            return required_bytes <= self.free_for_models
 
     def evaluate(self, model: ModelInfo, all_models: list[ModelInfo]) -> dict:
         required = model.estimated_vram
@@ -133,8 +135,10 @@ class Arbiter:
             "alternatives": alternatives,
         }
 
-    def reserve(self, model_id: str, memory_bytes: int, priority: int = 5):
-        self.budgets[model_id] = BudgetEntry(model_id, memory_bytes, priority)
+    async def reserve(self, model_id: str, memory_bytes: int, priority: int = 5):
+        async with self._lock:
+            self.budgets[model_id] = BudgetEntry(model_id, memory_bytes, priority)
 
-    def release(self, model_id: str):
-        self.budgets.pop(model_id, None)
+    async def release(self, model_id: str):
+        async with self._lock:
+            self.budgets.pop(model_id, None)

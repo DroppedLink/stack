@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
@@ -6,6 +7,8 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
+
+logger = logging.getLogger("stack.system")
 
 from stack.config import StackConfig, config_to_dict, save_config, load_config
 from stack.core.arbiter import Arbiter
@@ -237,10 +240,10 @@ async def start_model(model_id: str):
             raise HTTPException(409, f"Model '{model_id}' is already running")
         # Stale DB state — clean up so we can proceed
         logger.warning("Model %s marked as running but no process found; fixing stale state", model_id)
-        _arbiter.release(model_id)
+        await _arbiter.release(model_id)
         await _db.update_status(model_id, ModelStatus.AVAILABLE)
 
-    if not _arbiter.can_fit(model.estimated_vram):
+    if not await _arbiter.can_fit(model.estimated_vram):
         all_models = await _db.list_models()
         result = _arbiter.evaluate(model, all_models)
         raise HTTPException(
@@ -255,7 +258,7 @@ async def start_model(model_id: str):
             },
         )
 
-    _arbiter.reserve(model_id, model.estimated_vram, model.priority)
+    await _arbiter.reserve(model_id, model.estimated_vram, model.priority)
     await _db.update_status(model_id, ModelStatus.LOADING)
 
     await _db.log_activity(
@@ -279,7 +282,7 @@ async def start_model(model_id: str):
         updated = await _db.get_model(model_id)
         return {"status": "started", "model": updated}
     except Exception as e:
-        _arbiter.release(model_id)
+        await _arbiter.release(model_id)
         await _db.update_status(model_id, ModelStatus.ERROR)
         invalidate_health_cache()
         raise HTTPException(500, f"Failed to start model: {e}")
@@ -294,7 +297,7 @@ async def stop_model(model_id: str):
         raise HTTPException(409, f"Model '{model_id}' is not running")
 
     await _supervisor.stop_model(model_id)
-    _arbiter.release(model_id)
+    await _arbiter.release(model_id)
     await _db.update_status(model_id, ModelStatus.AVAILABLE)
     invalidate_health_cache()
     return {"status": "stopped", "model_id": model_id}
@@ -308,7 +311,7 @@ async def restart_model(model_id: str):
 
     if model.status == ModelStatus.RUNNING:
         await _supervisor.stop_model(model_id)
-        _arbiter.release(model_id)
+        await _arbiter.release(model_id)
         await _db.update_status(model_id, ModelStatus.AVAILABLE)
 
     return await start_model(model_id)
@@ -458,7 +461,39 @@ async def update_config(data: ConfigUpdateRequest):
         _config.memory.scan_interval_s = data.memory.scan_interval_s
 
     if data.registry is not None:
-        _config.registry.watched_paths = data.registry.watched_paths
+        # Validate watched_paths to prevent path traversal attacks
+        validated_paths = []
+        from pathlib import Path as _P
+        default_models_root = _P.home() / "models"
+        
+        for path_str in data.registry.watched_paths:
+            try:
+                path = _P(path_str)
+                # Resolve to normalize any .. components
+                resolved = path.resolve()
+                
+                # Check for explicit path traversal in original string
+                if ".." in path.as_posix().split("/"):
+                    raise ValueError(f"Path traversal detected: '{path_str}' contains '..'")
+                
+                # Ensure path is within allowed directory (user's models folder or system)
+                # Allow both user's models directory and absolute paths that don't traverse
+                if resolved.exists():
+                    # If it's under the default models root, ensure it stays there
+                    if str(resolved).startswith(str(default_models_root)):
+                        if not resolved.is_relative_to(default_models_root):
+                            raise ValueError(f"Path '{resolved}' escapes models root via symlink")
+                
+                validated_paths.append(str(resolved))
+                logger.debug(f"Validated registry path: {resolved}")
+            except (OSError, ValueError) as e:
+                logger.warning(f"Invalid registry path '{path_str}': {e}")
+                raise HTTPException(
+                    400, 
+                    detail=f"Invalid watched path '{path_str}': {e}"
+                )
+        
+        _config.registry.watched_paths = validated_paths
         _config.registry.scan_interval_s = data.registry.scan_interval_s
 
     if data.builtin_services is not None:

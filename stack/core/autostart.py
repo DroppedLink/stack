@@ -96,7 +96,7 @@ async def ensure_service_running(
         return False, False, f"No builtin service config for '{service_id}'"
 
     # Check memory budget via arbiter if available
-    if arbiter and not arbiter.can_fit(model.estimated_vram):
+    if arbiter and not await arbiter.can_fit(model.estimated_vram):
         free_gb = arbiter.free_for_models / (1024**3)
         needed_gb = model.estimated_vram / (1024**3)
         return False, False, (
@@ -106,7 +106,7 @@ async def ensure_service_running(
 
     # Reserve memory and start
     if arbiter:
-        arbiter.reserve(service_id, model.estimated_vram, model.priority)
+        await arbiter.reserve(service_id, model.estimated_vram, model.priority)
     await db.update_status(service_id, ModelStatus.LOADING)
 
     try:
@@ -119,7 +119,7 @@ async def ensure_service_running(
             # Clean up
             await supervisor.stop_model(service_id)
             if arbiter:
-                arbiter.release(service_id)
+                await arbiter.release(service_id)
             await db.update_status(service_id, ModelStatus.ERROR)
             return False, False, f"Service '{service_id}' failed to become healthy within {timeout}s"
 
@@ -131,7 +131,7 @@ async def ensure_service_running(
     except Exception as e:
         logger.error("Auto-start failed for %s: %s", service_id, e)
         if arbiter:
-            arbiter.release(service_id)
+            await arbiter.release(service_id)
         await db.update_status(service_id, ModelStatus.ERROR)
         return False, False, f"Failed to auto-start '{service_id}': {e}"
 

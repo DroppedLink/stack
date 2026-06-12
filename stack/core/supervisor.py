@@ -99,6 +99,7 @@ class Supervisor:
     def __init__(self, config: StackConfig):
         self.config = config
         self.processes: dict[str, ProcessInfo] = {}
+        self._process_lock = asyncio.Lock()  # Protects processes dict from concurrent modifications
         self._monitor_task: asyncio.Task | None = None
         self._db: Database | None = None
         self._stopped_by_user: set[str] = set()
@@ -115,11 +116,12 @@ class Supervisor:
 
     # --- Port management ---
 
-    def _resolve_port(self, model_id: str) -> int:
+    async def _resolve_port(self, model_id: str) -> int:
         """Use configured port if available, otherwise auto-allocate."""
         if model_id in self._port_map:
             return self._port_map[model_id]
-        used = {p.port for p in self.processes.values()}
+        async with self._process_lock:
+            used = {p.port for p in self.processes.values()}
         port = 8001
         while port in used:
             port += 1
@@ -127,27 +129,28 @@ class Supervisor:
 
     # --- State file ---
 
-    def _write_state(self):
+    async def _write_state(self):
         """Persist running service state to disk."""
-        state = {}
-        for mid, info in self.processes.items():
-            # Isolate each process so one bad entry doesn't block the rest
+        async with self._process_lock:
+            state = {}
+            for mid, info in self.processes.items():
+                # Isolate each process so one bad entry doesn't block the rest
+                try:
+                    proc = info.process
+                    pid = proc.pid if proc else None
+                    if pid and (info.process.returncode is None):
+                        state[mid] = {
+                            "pid": pid,
+                            "port": info.port,
+                            "started_at": info.started_at,
+                            "memory_budget": info.memory_budget,
+                        }
+                except Exception as e:
+                    logger.warning("Skipping state for %s: %s", mid, e)
             try:
-                proc = info.process
-                pid = proc.pid if proc else None
-                if pid and (info.process.returncode is None):
-                    state[mid] = {
-                        "pid": pid,
-                        "port": info.port,
-                        "started_at": info.started_at,
-                        "memory_budget": info.memory_budget,
-                    }
-            except Exception as e:
-                logger.warning("Skipping state for %s: %s", mid, e)
-        try:
-            STATE_FILE.write_text(json.dumps(state, indent=2))
-        except (OSError, TypeError) as e:
-            logger.warning("Failed to write state file: %s", e)
+                STATE_FILE.write_text(json.dumps(state, indent=2))
+            except (OSError, TypeError) as e:
+                logger.warning("Failed to write state file: %s", e)
 
     def _read_state(self) -> dict:
         """Read persisted state from disk."""
@@ -204,7 +207,8 @@ class Supervisor:
                         started_at=saved.get("started_at", time.time()) if saved else time.time(),
                         adopted=True,
                     )
-                    self.processes[m.id] = info
+                    async with self._process_lock:
+                        self.processes[m.id] = info
                     await self._db.update_status(m.id, ModelStatus.RUNNING, f"http://localhost:{port}")
                     adopted += 1
                 else:
@@ -291,7 +295,10 @@ class Supervisor:
 
     async def _monitor_loop(self):
         while True:
-            for model_id, info in list(self.processes.items()):
+            # Take a snapshot of processes to avoid holding lock during crash handling
+            async with self._process_lock:
+                processes_snapshot = list(self.processes.items())
+            for model_id, info in processes_snapshot:
                 if info.process.returncode is not None:
                     await self._handle_crash(model_id, info)
             await asyncio.sleep(2)
@@ -314,8 +321,9 @@ class Supervisor:
                 metadata={"exit_code": exit_code},
             )
 
-        self.processes.pop(model_id, None)
-        self._write_state()
+        async with self._process_lock:
+            self.processes.pop(model_id, None)
+        await self._write_state()
 
         if model_id in self._stopped_by_user:
             self._stopped_by_user.discard(model_id)
@@ -381,7 +389,7 @@ class Supervisor:
         self, model: ModelInfo, mem_budget: int
     ) -> ProcessInfo:
         profile = get_profile(model.backend)
-        port = self._resolve_port(model.id)
+        port = await self._resolve_port(model.id)
         spec = profile.build_launch_command(model, port, mem_budget, self.config)
 
         logger.info("Starting %s: %s", model.id, " ".join(spec.command))
@@ -398,7 +406,8 @@ class Supervisor:
             port=port,
             memory_budget=mem_budget,
         )
-        self.processes[model.id] = info
+        async with self._process_lock:
+            self.processes[model.id] = info
 
         asyncio.create_task(
             self._read_stream(process.stdout, info.stdout_buffer, model.id)
@@ -407,7 +416,7 @@ class Supervisor:
             self._read_stream(process.stderr, info.stderr_buffer, model.id)
         )
 
-        self._write_state()
+        await self._write_state()
         if self._db:
             await self._db.log_activity(
                 "service",
@@ -426,7 +435,7 @@ class Supervisor:
     async def start_service(
         self, service: BuiltinService, mem_budget: int
     ) -> ProcessInfo:
-        port = self._resolve_port(service.id)
+        port = await self._resolve_port(service.id)
         await self._reap_port_zombies(port)
         python = sys.executable
         cmd = [
@@ -457,7 +466,8 @@ class Supervisor:
             port=port,
             memory_budget=mem_budget,
         )
-        self.processes[service.id] = info
+        async with self._process_lock:
+            self.processes[service.id] = info
 
         asyncio.create_task(
             self._read_stream(process.stdout, info.stdout_buffer, service.id)
@@ -466,7 +476,7 @@ class Supervisor:
             self._read_stream(process.stderr, info.stderr_buffer, service.id)
         )
 
-        self._write_state()
+        await self._write_state()
         if self._db:
             await self._db.log_activity(
                 "service",
@@ -535,9 +545,10 @@ class Supervisor:
     # --- Stop ---
 
     async def stop_model(self, model_id: str) -> bool:
-        info = self.processes.get(model_id)
-        if not info:
-            return False
+        async with self._process_lock:
+            info = self.processes.get(model_id)
+            if not info:
+                return False
 
         self._stopped_by_user.add(model_id)
 
@@ -576,8 +587,9 @@ class Supervisor:
             except asyncio.TimeoutError:
                 pass
 
-        del self.processes[model_id]
-        self._write_state()
+        async with self._process_lock:
+            self.processes.pop(model_id, None)
+        await self._write_state()
         if self._db:
             await self._db.log_activity(
                 "service",
@@ -596,10 +608,11 @@ class Supervisor:
         *timeout* seconds for them to stabilize.
         """
         cutoff = time.time() - 60.0
-        active = [
-            mid for mid, info in self.processes.items()
-            if info.process.returncode is None and info.started_at > cutoff
-        ]
+        async with self._process_lock:
+            active = [
+                mid for mid, info in self.processes.items()
+                if info.process.returncode is None and info.started_at > cutoff
+            ]
         if not active:
             return
         logger.info(
@@ -609,10 +622,11 @@ class Supervisor:
         deadline = time.monotonic() + timeout
         while active and time.monotonic() < deadline:
             still_active = []
-            for mid in active:
-                info = self.processes.get(mid)
-                if info and info.process.returncode is None and info.started_at > cutoff:
-                    still_active.append(mid)
+            async with self._process_lock:
+                for mid in active:
+                    info = self.processes.get(mid)
+                    if info and info.process.returncode is None and info.started_at > cutoff:
+                        still_active.append(mid)
             if not still_active:
                 break
             active = still_active
@@ -631,7 +645,9 @@ class Supervisor:
 
         await self.drain()
 
-        for model_id in list(self.processes.keys()):
+        async with self._process_lock:
+            model_ids = list(self.processes.keys())
+        for model_id in model_ids:
             await self.stop_model(model_id)
         self._clear_state()
 

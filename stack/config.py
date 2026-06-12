@@ -163,6 +163,21 @@ def save_config(cfg: StackConfig, path: str | Path = "config.yaml") -> None:
 def load_config(path: str | Path = "config.yaml") -> StackConfig:
     path = Path(path)
 
+    # If path doesn't exist, try resolving relative to the project root
+    # (handles case where server starts from web/ subdirectory)
+    if not path.exists():
+        # Try parent of current directory (if we're in web/, look in ../)
+        current_dir = Path.cwd()
+        parent_config = current_dir.parent / path
+        if parent_config.exists():
+            path = parent_config
+        else:
+            # Try resolving relative to this file's directory (stack/)
+            this_file_dir = Path(__file__).parent
+            root_config = this_file_dir / path
+            if root_config.exists():
+                path = root_config
+
     # API keys from env var are always available, even without a config file
     api_keys_env = os.environ.get("STACK_API_KEYS")
     if api_keys_env:

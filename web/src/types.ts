@@ -255,6 +255,7 @@ export interface ImageHistoryQueryParams {
   starred?: boolean;
   date_from?: string;
   date_to?: string;
+  status?: string;
   limit?: number;
   offset?: number;
 }

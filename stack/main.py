@@ -78,21 +78,23 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
         start = time.monotonic()
         logger.info("--> %s %s", request.method, request.url.path)
 
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
 
-        elapsed_ms = (time.monotonic() - start) * 1000
-        logger.info(
-            "<-- %s %s %d %.1fms",
-            request.method,
-            request.url.path,
-            response.status_code,
-            elapsed_ms,
-        )
+            elapsed_ms = (time.monotonic() - start) * 1000
+            logger.info(
+                "<-- %s %s %d %.1fms",
+                request.method,
+                request.url.path,
+                response.status_code,
+                elapsed_ms,
+            )
 
-        response.headers["X-Request-ID"] = req_id
-        # Clear context after response
-        request_id.set(None)
-        return response
+            response.headers["X-Request-ID"] = req_id
+            return response
+        finally:
+            # Always clear context, even if an exception occurs
+            request_id.set(None)
 
 
 @asynccontextmanager
@@ -222,10 +224,17 @@ async def llm_proxy(request: Request, path: str):
     target_url = f"/{path}"
     headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host",)}
     body = await request.body()
-    try:
-        is_stream = body and json.loads(body).get("stream", False)
-    except (json.JSONDecodeError, ValueError):
-        is_stream = False
+    is_stream = False
+    if body:
+        try:
+            parsed = json.loads(body)
+            is_stream = parsed.get("stream", False)
+        except json.JSONDecodeError:
+            # Malformed JSON - pass through as-is, let upstream handle it
+            pass
+        except TypeError:
+            # body is not JSON-decodable (e.g., None) - pass through
+            pass
 
     try:
         if is_stream:

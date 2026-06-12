@@ -33,7 +33,7 @@ interface Props {
   imageModelId: string;
   imageModelName: string;
   onStart: (id: string) => void;
-  onAdvancedMode: () => void;
+  onAdvancedMode: (config: ImageConfig) => void;
   applyTemplate?: { category: string; config: Record<string, unknown> } | null;
   onTemplateApplied?: () => void;
 }
@@ -116,6 +116,7 @@ export function ImageWizard({ imageModelRunning, imageModelId, imageModelName, o
         onLoadPreset={handleLoadPreset}
         onToggleGallery={() => setShowGallery(!showGallery)}
         showGallery={showGallery}
+        currentConfig={config}
       />
 
       {showGallery ? (

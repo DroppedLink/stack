@@ -784,6 +784,7 @@ async def list_history(
     height: int | None = Query(None, description="Filter by height"),
     date_from: str | None = Query(None, description="ISO date start (YYYY-MM-DD)"),
     date_to: str | None = Query(None, description="ISO date end (YYYY-MM-DD)"),
+    status: str | None = Query(None, description="Filter by status (pending, running, completed, failed, scheduled)"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
@@ -797,6 +798,7 @@ async def list_history(
         height=height,
         date_from=date_from,
         date_to=date_to,
+        status=status,
     )
 
 

@@ -57,19 +57,23 @@ class Database:
             self._conn = None
 
     async def upsert_model(self, model: ModelInfo):
-        await self._conn.execute(
-            """INSERT OR REPLACE INTO models
-               (id, name, type, path, backend, size_disk, estimated_vram,
-                quantization, parameters, status, endpoint, priority, capabilities)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                model.id, model.name, model.type.value, model.path,
-                model.backend.value, model.size_disk, model.estimated_vram,
-                model.quantization, model.parameters, model.status.value,
-                model.endpoint, model.priority, json.dumps(model.capabilities),
-            ),
-        )
-        await self._conn.commit()
+        try:
+            await self._conn.execute(
+                """INSERT OR REPLACE INTO models
+                   (id, name, type, path, backend, size_disk, estimated_vram,
+                    quantization, parameters, status, endpoint, priority, capabilities)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    model.id, model.name, model.type.value, model.path,
+                    model.backend.value, model.size_disk, model.estimated_vram,
+                    model.quantization, model.parameters, model.status.value,
+                    model.endpoint, model.priority, json.dumps(model.capabilities),
+                ),
+            )
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
 
     async def get_model(self, model_id: str) -> ModelInfo | None:
         cursor = await self._conn.execute(
@@ -242,21 +246,25 @@ class Database:
         self, entry_id: str, word: str | None = None,
         replacement: str | None = None, description: str | None = None,
     ):
-        if word is not None:
-            await self._conn.execute(
-                "UPDATE pronunciation_dict SET word = ? WHERE id = ?", (word, entry_id)
-            )
-        if replacement is not None:
-            await self._conn.execute(
-                "UPDATE pronunciation_dict SET replacement = ? WHERE id = ?",
-                (replacement, entry_id),
-            )
-        if description is not None:
-            await self._conn.execute(
-                "UPDATE pronunciation_dict SET description = ? WHERE id = ?",
-                (description, entry_id),
-            )
-        await self._conn.commit()
+        try:
+            if word is not None:
+                await self._conn.execute(
+                    "UPDATE pronunciation_dict SET word = ? WHERE id = ?", (word, entry_id)
+                )
+            if replacement is not None:
+                await self._conn.execute(
+                    "UPDATE pronunciation_dict SET replacement = ? WHERE id = ?",
+                    (replacement, entry_id),
+                )
+            if description is not None:
+                await self._conn.execute(
+                    "UPDATE pronunciation_dict SET description = ? WHERE id = ?",
+                    (description, entry_id),
+                )
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
 
     async def delete_pronunciation(self, entry_id: str):
         await self._conn.execute(
@@ -358,32 +366,36 @@ class Database:
                                    config: "MusicConfig | None" = None) -> "MusicPreset | None":
         from stack.models import MusicConfig
         now = datetime.now(timezone.utc).isoformat()
-        if name is not None:
-            await self._conn.execute(
-                "UPDATE music_presets SET name = ?, updated_at = ? WHERE id = ?",
-                (name, now, preset_id),
-            )
-        if config is not None:
-            await self._conn.execute(
-                """UPDATE music_presets
-                   SET title=?, lyrics=?, genre=?, sub_style=?, tempo=?,
-                       mood=?, instrumentation=?, duration=?, language=?, updated_at=?,
-                       caption=?, vocal_description=?, key=?, time_signature=?,
-                       instrumental=?, inference_steps=?, guidance_scale=?,
-                       negative_prompt=?, solver=?, bitrate=?,
-                       lora_name=?, lora_strength=?
-                   WHERE id = ?""",
-                (config.title, config.lyrics, config.genre, config.sub_style,
-                 config.tempo, config.mood, config.instrumentation, config.duration,
-                 config.language, now,
-                 config.caption, config.vocal_description, config.key,
-                 config.time_signature, int(config.instrumental),
-                 config.inference_steps, config.guidance_scale, config.negative_prompt,
-                 config.solver, config.bitrate,
-                 config.lora_name, config.lora_strength,
-                 preset_id),
-            )
-        await self._conn.commit()
+        try:
+            if name is not None:
+                await self._conn.execute(
+                    "UPDATE music_presets SET name = ?, updated_at = ? WHERE id = ?",
+                    (name, now, preset_id),
+                )
+            if config is not None:
+                await self._conn.execute(
+                    """UPDATE music_presets
+                       SET title=?, lyrics=?, genre=?, sub_style=?, tempo=?,
+                           mood=?, instrumentation=?, duration=?, language=?, updated_at=?,
+                           caption=?, vocal_description=?, key=?, time_signature=?,
+                           instrumental=?, inference_steps=?, guidance_scale=?,
+                           negative_prompt=?, solver=?, bitrate=?,
+                           lora_name=?, lora_strength=?
+                       WHERE id = ?""",
+                    (config.title, config.lyrics, config.genre, config.sub_style,
+                     config.tempo, config.mood, config.instrumentation, config.duration,
+                     config.language, now,
+                     config.caption, config.vocal_description, config.key,
+                     config.time_signature, int(config.instrumental),
+                     config.inference_steps, config.guidance_scale, config.negative_prompt,
+                     config.solver, config.bitrate,
+                     config.lora_name, config.lora_strength,
+                     preset_id),
+                )
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
         return await self.get_music_preset(preset_id)
 
     async def delete_music_preset(self, preset_id: str):
@@ -485,11 +497,15 @@ class Database:
             updates.append("scheduled_for = ?")
             params.append(scheduled_for)
         params.append(gen_id)
-        await self._conn.execute(
-            f"UPDATE music_history SET {', '.join(updates)} WHERE id = ?",
-            params,
-        )
-        await self._conn.commit()
+        try:
+            await self._conn.execute(
+                f"UPDATE music_history SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
 
     async def get_scheduled_music_generations(self) -> list["MusicGeneration"]:
         """Return all generations with status='scheduled'."""
@@ -562,11 +578,15 @@ class Database:
             params.append(json.dumps(tags))
         if updates:
             params.append(gen_id)
-            await self._conn.execute(
-                f"UPDATE music_history SET {', '.join(updates)} WHERE id = ?",
-                params,
-            )
-            await self._conn.commit()
+            try:
+                await self._conn.execute(
+                    f"UPDATE music_history SET {', '.join(updates)} WHERE id = ?",
+                    params,
+                )
+                await self._conn.commit()
+            except Exception:
+                await self._conn.rollback()
+                raise
 
     @staticmethod
     def _row_to_music_generation(row) -> "MusicGeneration":
@@ -635,17 +655,21 @@ class Database:
     async def update_image_preset(self, preset_id: str, name: str | None = None,
                                    config: "ImageConfig | None" = None) -> "ImagePreset | None":
         now = datetime.now(timezone.utc).isoformat()
-        if name is not None:
-            await self._conn.execute(
-                "UPDATE image_presets SET name = ?, updated_at = ? WHERE id = ?",
-                (name, now, preset_id),
-            )
-        if config is not None:
-            await self._conn.execute(
-                "UPDATE image_presets SET config = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(config.model_dump()), now, preset_id),
-            )
-        await self._conn.commit()
+        try:
+            if name is not None:
+                await self._conn.execute(
+                    "UPDATE image_presets SET name = ?, updated_at = ? WHERE id = ?",
+                    (name, now, preset_id),
+                )
+            if config is not None:
+                await self._conn.execute(
+                    "UPDATE image_presets SET config = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(config.model_dump()), now, preset_id),
+                )
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
         return await self.get_image_preset(preset_id)
 
     async def delete_image_preset(self, preset_id: str) -> bool:
@@ -724,11 +748,15 @@ class Database:
             updates.append("scheduled_for = ?")
             params.append(scheduled_for)
         params.append(gen_id)
-        await self._conn.execute(
-            f"UPDATE image_history SET {', '.join(updates)} WHERE id = ?",
-            params,
-        )
-        await self._conn.commit()
+        try:
+            await self._conn.execute(
+                f"UPDATE image_history SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
 
     async def get_scheduled_image_generations(self) -> list["ImageGeneration"]:
         """Return all image generations with status='scheduled'."""
@@ -748,6 +776,7 @@ class Database:
         height: int | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
+        status: str | None = None,
     ) -> list["ImageGeneration"]:
         """List image generations with optional SQL-level filtering."""
         base = "SELECT * FROM image_history"
@@ -778,6 +807,10 @@ class Database:
             conditions.append("created_at <= ?")
             params.append(f"{date_to}T23:59:59")
 
+        if status:
+            conditions.append("status = ?")
+            params.append(status)
+
         where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
         q = f"{base}{where} ORDER BY created_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
@@ -800,11 +833,15 @@ class Database:
             params.append(json.dumps(tags))
         if updates:
             params.append(gen_id)
-            await self._conn.execute(
-                f"UPDATE image_history SET {', '.join(updates)} WHERE id = ?",
-                params,
-            )
-            await self._conn.commit()
+            try:
+                await self._conn.execute(
+                    f"UPDATE image_history SET {', '.join(updates)} WHERE id = ?",
+                    params,
+                )
+                await self._conn.commit()
+            except Exception:
+                await self._conn.rollback()
+                raise
 
     @staticmethod
     def _row_to_image_generation(row) -> "ImageGeneration":
@@ -964,10 +1001,14 @@ class Database:
             updates.append("config = ?")
             params.append(config)
         params.append(template_id)
-        await self._conn.execute(
-            f"UPDATE templates SET {', '.join(updates)} WHERE id = ?", params
-        )
-        await self._conn.commit()
+        try:
+            await self._conn.execute(
+                f"UPDATE templates SET {', '.join(updates)} WHERE id = ?", params
+            )
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
         return await self.get_template(template_id)
 
     async def delete_template(self, template_id: str):
@@ -1072,17 +1113,21 @@ class Database:
                            reasoning: str | None = None,
                            audio_url: str | None = None) -> dict:
         now = datetime.now(timezone.utc).isoformat()
-        cursor = await self._conn.execute(
-            """INSERT INTO conversation_messages
-               (conversation_id, role, content, reasoning, audio_url, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (conversation_id, role, content, reasoning, audio_url, now),
-        )
-        await self._conn.execute(
-            "UPDATE conversations SET updated_at = ? WHERE id = ?",
-            (now, conversation_id),
-        )
-        await self._conn.commit()
+        try:
+            cursor = await self._conn.execute(
+                """INSERT INTO conversation_messages
+                   (conversation_id, role, content, reasoning, audio_url, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (conversation_id, role, content, reasoning, audio_url, now),
+            )
+            await self._conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (now, conversation_id),
+            )
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
         return {
             "id": cursor.lastrowid, "conversation_id": conversation_id,
             "role": role, "content": content, "reasoning": reasoning,
@@ -1090,11 +1135,15 @@ class Database:
         }
 
     async def delete_conversation(self, conversation_id: str):
-        await self._conn.execute(
-            "DELETE FROM conversation_messages WHERE conversation_id = ?",
-            (conversation_id,),
-        )
-        await self._conn.execute(
-            "DELETE FROM conversations WHERE id = ?", (conversation_id,)
-        )
-        await self._conn.commit()
+        try:
+            await self._conn.execute(
+                "DELETE FROM conversation_messages WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            await self._conn.execute(
+                "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+            )
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise

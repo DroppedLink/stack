@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
-import { ModelInfo } from './types';
+import { ModelInfo, ImageConfig } from './types';
 import { api } from './api';
 import { useWebSocket, useKeyboardShortcuts } from './hooks';
 import { ToastProvider, useToast } from './components/Toast';
@@ -48,6 +48,7 @@ function AppContent() {
   const [selectedModel, setSelectedModel] = useState<ModelInfo | null>(null);
   const [manualMode, setManualMode] = useState(false);
   const [imageManualMode, setImageManualMode] = useState(false);
+  const [imageStudioInitialConfig, setImageStudioInitialConfig] = useState<ImageConfig | null>(null);
   const [applyTemplate, setApplyTemplate] = useState<{category: string; config: Record<string, unknown>} | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const { status, connectionState } = useWebSocket('/ws');
@@ -225,6 +226,8 @@ function AppContent() {
                 imageModelRunning={models.some((m) => m.type === 'image_gen' && m.status === 'running')}
                 imageModelId={models.find((m) => m.type === 'image_gen' && m.status === 'running')?.id ?? ''}
                 onStart={handleStart}
+                initialConfig={imageStudioInitialConfig}
+                onConfigConsumed={() => setImageStudioInitialConfig(null)}
               />
             ) : (
               <ImageWizard
@@ -232,7 +235,7 @@ function AppContent() {
                 imageModelId={models.find((m) => m.type === 'image_gen' && m.status === 'running')?.id ?? ''}
                 imageModelName={models.find((m) => m.type === 'image_gen' && m.status === 'running')?.name ?? ''}
                 onStart={handleStart}
-                onAdvancedMode={() => setImageManualMode(true)}
+                onAdvancedMode={(config) => { setImageStudioInitialConfig(config); setImageManualMode(true); }}
                 applyTemplate={view === 'image' ? applyTemplate : null}
                 onTemplateApplied={() => setApplyTemplate(null)}
               />

@@ -6,10 +6,11 @@ interface Props {
   imageModelRunning: boolean;
   imageModelName: string;
   onStartModel: () => void;
-  onAdvancedMode: () => void;
+  onAdvancedMode: (config: import('../types').ImageConfig) => void;
   onLoadPreset: (preset: ImagePreset) => void;
   onToggleGallery: () => void;
   showGallery: boolean;
+  currentConfig: import('../types').ImageConfig;
 }
 
 export function ImageWizardToolbar({
@@ -20,6 +21,7 @@ export function ImageWizardToolbar({
   onLoadPreset,
   onToggleGallery,
   showGallery,
+  currentConfig,
 }: Props) {
   const [presets, setPresets] = useState<ImagePreset[]>([]);
   const [showPresets, setShowPresets] = useState(false);
@@ -80,7 +82,7 @@ export function ImageWizardToolbar({
         </div>
 
         <button
-          onClick={onAdvancedMode}
+          onClick={() => onAdvancedMode(currentConfig)}
           className="rounded px-3 py-1 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors border border-gray-200 dark:border-gray-800"
         >
           Advanced
