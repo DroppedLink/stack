@@ -753,8 +753,8 @@ async def _run_generation_inner(
                         guidance_scale=config.guidance_scale,
                         seed=config.seed,
                         generation_id=gen_id,
-                        image_path=str(image_paths[0]),
-                        lora_name=config.lora_name or None,
+                        first_image_path=str(image_paths[0]),
+                        lora_name=config.lora_name,
                         lora_strength=config.lora_strength,
                     )
                     logger.info("Cached generation %s with seed=%s", gen_id, config.seed)
