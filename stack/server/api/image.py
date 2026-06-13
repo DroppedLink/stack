@@ -752,7 +752,6 @@ async def _run_generation_inner(
                         num_inference_steps=config.num_inference_steps,
                         guidance_scale=config.guidance_scale,
                         seed=config.seed,
-                        num_images=config.num_images,
                         generation_id=gen_id,
                         image_path=str(image_paths[0]),
                         lora_name=config.lora_name or None,
