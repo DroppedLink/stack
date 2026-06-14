@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to Claude Code (claude.ai/code) when working with this repository.
 
 ## Project Overview
 
@@ -40,14 +40,24 @@ Tests use `pytest-asyncio` with `asyncio_mode = "auto"` — async test functions
 - **Registry** — Auto-discovers models by scanning watched paths from config.yaml.
 - **Health** — `/healthz` endpoint checking arbiter, supervisor, and database subsystems. Returns 503 during shutdown.
 - **Profiles** — Backend-specific launch profiles (vLLM, llama.cpp, diffusers, etc.) that compute memory requirements and CLI args.
+- **Repositories** (`stack/core/repositories/`) — Database access layer with domain-specific repositories:
+  - `BaseRepository` — Connection management and query builder utilities
+  - `ModelRepository` — Model registry operations
+  - `GenerationRepository` — Voice generation history
+  - `PronunciationRepository` — Pronunciation dictionary
+  - `MusicPresetRepository` — Music presets
+  - `ImagePresetRepository` — Image presets
+  - `ConversationRepository` — Activity logging
 
-**API layer** (`stack/server/api/`): FastAPI routers mounted under `/api/v1/`. Each domain has an `init_*()` function that wires dependencies. Key routers:
-- `system.py` — System status, memory, model info
-- `services.py` — Start/stop services, status queries
-- `voice.py` — TTS generation, voice management
-- `music.py` — Music generation, LoRA management
+**API layer** (`stack/server/api/`): FastAPI routers using dependency injection via `stack/server/dependencies.py`. Each router declares its dependencies via FastAPI's `Depends()` for testability and clarity. Key routers:
+- `system.py` — System status, memory, model info (uses DI)
+- `services.py` — Start/stop services, status queries (uses DI)
+- `voice.py` — TTS generation, voice management (legacy init pattern)
+- `music.py` — Music generation, LoRA management (legacy init pattern)
 - `llm_proxy.py` — Reverse proxy to vLLM on port 8000 (handles SSE streaming)
 - `voice_api.py` — External API with key-based auth
+
+**Dependency Injection** (`stack/server/dependencies.py`): Provides dependency functions like `get_db()`, `get_arbiter()`, `get_supervisor()`, `get_config()`, and repository getters. Replaces global state pattern for better testability.
 
 **Runners** (`stack/runners/`): Subprocess wrappers for each AI backend (vLLM, F5-TTS, Whisper, ACE-Step). Each is a standalone HTTP server that the supervisor manages as a child process.
 
@@ -75,3 +85,31 @@ Key files: `App.tsx` (routing), `api.ts` (REST client), `hooks.ts` (WebSocket ho
 - Frontend builds go to `stack/web_static/` (untracked in git — rebuild with `cd web && npm run build`).
 - Unhandled exceptions return structured JSON: `{"error", "detail", "request_id"}`.
 - The supervisor kills orphaned processes holding a service port before starting a new instance (zombie reaping).
+
+## Dependency Injection Pattern
+
+The codebase is migrating from global module-level state to FastAPI dependency injection:
+
+**Pattern:**
+```python
+from fastapi import Depends
+from stack.server.dependencies import get_db, get_supervisor
+
+@router.get("/endpoint")
+async def my_endpoint(
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+):
+    # Use db and supervisor
+    pass
+```
+
+**Completed:** `system.py`, `services.py`  
+**In Progress:** `voice.py`, `music.py`, `image.py`, other routers
+
+To migrate a router:
+1. Add dependency imports from `stack.server.dependencies`
+2. Update endpoint signatures to use `Depends()`
+3. Remove module-level globals (`_db`, `_supervisor`, etc.)
+4. Remove or simplify `init_*()` function
+5. Update `main.py` if needed
