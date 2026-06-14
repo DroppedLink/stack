@@ -1,3 +1,6 @@
+# stack/server/api/system.py
+from __future__ import annotations
+
 import asyncio
 import logging
 import time
@@ -5,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Depends
 from fastapi.responses import HTMLResponse
 
 logger = logging.getLogger("stack.system")
@@ -36,31 +39,24 @@ from stack.models import (
     HardwareInfo,
 )
 from stack.server.api.services import _get_builtin_service
+from stack.server.dependencies import (
+    get_db,
+    get_arbiter,
+    get_supervisor,
+    get_registry,
+    get_config,
+    get_model_repository,
+    get_conversation_repository,
+)
 
 router = APIRouter()
 
-_arbiter: Arbiter | None = None
-_supervisor: Supervisor | None = None
-_registry: Registry | None = None
-_db: Database | None = None
-_config: StackConfig | None = None
-_pending_plans: dict[str, dict] = {}
-
-
-def init_system(arbiter, supervisor, registry, db, config):
-    global _arbiter, _supervisor, _registry, _db, _config
-    _arbiter = arbiter
-    _supervisor = supervisor
-    _registry = registry
-    _db = db
-    _config = config
-
-
-# --- Health rollup with 10-second cache ---
-
+# Keep cache globals as they're module-level state
 _health_cache: SystemHealthResponse | None = None
 _health_cache_ts: float = 0
 _HEALTH_CACHE_TTL = 10.0
+
+_pending_plans: dict[str, dict] = {}
 
 
 def invalidate_health_cache():
@@ -69,9 +65,9 @@ def invalidate_health_cache():
     _health_cache_ts = 0
 
 
-async def _probe_service(svc, client: httpx.AsyncClient) -> ServiceHealthCheck:
+async def _probe_service(svc, client: httpx.AsyncClient, supervisor: Supervisor) -> ServiceHealthCheck:
     """Probe a single service's health endpoint."""
-    info = _supervisor.get_info(svc.id)
+    info = supervisor.get_info(svc.id)
     is_running = info is not None and info.process.returncode is None
 
     if not is_running:
@@ -132,17 +128,20 @@ async def _probe_service(svc, client: httpx.AsyncClient) -> ServiceHealthCheck:
 
 
 @router.get("/system/health", response_model=SystemHealthResponse)
-async def system_health():
+async def system_health(
+    config: StackConfig = Depends(get_config),
+    supervisor: Supervisor = Depends(get_supervisor),
+):
     global _health_cache, _health_cache_ts
 
     now = time.monotonic()
     if _health_cache and (now - _health_cache_ts) < _HEALTH_CACHE_TTL:
         return _health_cache
 
-    services = _config.builtin_services
+    services = config.builtin_services
     async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=2.0)) as client:
         results = await asyncio.gather(
-            *[_probe_service(svc, client) for svc in services]
+            *[_probe_service(svc, client, supervisor) for svc in services]
         )
 
     checks = list(results)
@@ -170,14 +169,18 @@ async def system_health():
 
 
 @router.get("/system/status", response_model=SystemStatus)
-async def system_status():
-    models = await _db.list_models()
+async def system_status(
+    db: Database = Depends(get_db),
+    arbiter: Arbiter = Depends(get_arbiter),
+    supervisor: Supervisor = Depends(get_supervisor),
+):
+    models = await db.list_models()
     running = [m for m in models if m.status == ModelStatus.RUNNING]
 
     running_infos = []
     for m in running:
-        uptime = _supervisor.get_uptime(m.id)
-        info = _supervisor.get_info(m.id)
+        uptime = supervisor.get_uptime(m.id)
+        info = supervisor.get_info(m.id)
         running_infos.append(
             RunningModel(
                 id=m.id,
@@ -209,7 +212,7 @@ async def system_status():
                     caps.vision = True
 
     return SystemStatus(
-        memory=_arbiter.get_memory_state(),
+        memory=arbiter.get_memory_state(),
         running_models=running_infos,
         capabilities=caps,
         hardware=HardwareInfo(),
@@ -217,35 +220,48 @@ async def system_status():
 
 
 @router.get("/models", response_model=list[ModelInfo])
-async def list_models(limit: int = 200, offset: int = 0):
-    return await _db.list_models(limit=limit, offset=offset)
+async def list_models(
+    db: Database = Depends(get_db),
+    limit: int = 200,
+    offset: int = 0,
+):
+    return await db.list_models(limit=limit, offset=offset)
 
 
 @router.get("/models/{model_id}", response_model=ModelInfo)
-async def get_model(model_id: str):
-    model = await _db.get_model(model_id)
+async def get_model(
+    model_id: str,
+    db: Database = Depends(get_db),
+):
+    model = await db.get_model(model_id)
     if not model:
         raise HTTPException(404, f"Model '{model_id}' not found")
     return model
 
 
 @router.post("/models/{model_id}/start")
-async def start_model(model_id: str):
-    model = await _db.get_model(model_id)
+async def start_model(
+    model_id: str,
+    db: Database = Depends(get_db),
+    arbiter: Arbiter = Depends(get_arbiter),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+):
+    model = await db.get_model(model_id)
     if not model:
         raise HTTPException(404, f"Model '{model_id}' not found")
     if model.status == ModelStatus.RUNNING:
-        # Check for stale state: DB says running but no actual process exists
-        if _supervisor.is_running(model_id):
+        # Check for stale state
+        if supervisor.is_running(model_id):
             raise HTTPException(409, f"Model '{model_id}' is already running")
         # Stale DB state — clean up so we can proceed
         logger.warning("Model %s marked as running but no process found; fixing stale state", model_id)
-        await _arbiter.release(model_id)
-        await _db.update_status(model_id, ModelStatus.AVAILABLE)
+        await arbiter.release(model_id)
+        await db.update_status(model_id, ModelStatus.AVAILABLE)
 
-    if not await _arbiter.can_fit(model.estimated_vram):
-        all_models = await _db.list_models()
-        result = _arbiter.evaluate(model, all_models)
+    if not await arbiter.can_fit(model.estimated_vram):
+        all_models = await db.list_models()
+        result = arbiter.evaluate(model, all_models)
         raise HTTPException(
             409,
             detail={
@@ -258,10 +274,10 @@ async def start_model(model_id: str):
             },
         )
 
-    await _arbiter.reserve(model_id, model.estimated_vram, model.priority)
-    await _db.update_status(model_id, ModelStatus.LOADING)
+    await arbiter.reserve(model_id, model.estimated_vram, model.priority)
+    await db.update_status(model_id, ModelStatus.LOADING)
 
-    await _db.log_activity(
+    await db.log_activity(
         "system",
         f"Model start requested: {model.name}",
         description=f"Estimated VRAM: {model.estimated_vram / (1024**3):.1f} GB",
@@ -273,58 +289,74 @@ async def start_model(model_id: str):
     try:
         svc = _get_builtin_service(model_id)
         if svc:
-            info = await _supervisor.start_service(svc, model.estimated_vram)
+            info = await supervisor.start_service(svc, model.estimated_vram)
         else:
-            info = await _supervisor.start_model(model, model.estimated_vram)
+            info = await supervisor.start_model(model, model.estimated_vram)
         endpoint = f"http://localhost:{info.port}"
-        await _db.update_status(model_id, ModelStatus.RUNNING, endpoint)
+        await db.update_status(model_id, ModelStatus.RUNNING, endpoint)
         invalidate_health_cache()
-        updated = await _db.get_model(model_id)
+        updated = await db.get_model(model_id)
         return {"status": "started", "model": updated}
     except Exception as e:
-        await _arbiter.release(model_id)
-        await _db.update_status(model_id, ModelStatus.ERROR)
+        await arbiter.release(model_id)
+        await db.update_status(model_id, ModelStatus.ERROR)
         invalidate_health_cache()
         raise HTTPException(500, f"Failed to start model: {e}")
 
 
 @router.post("/models/{model_id}/stop")
-async def stop_model(model_id: str):
-    model = await _db.get_model(model_id)
+async def stop_model(
+    model_id: str,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
+    model = await db.get_model(model_id)
     if not model:
         raise HTTPException(404, f"Model '{model_id}' not found")
     if model.status != ModelStatus.RUNNING:
         raise HTTPException(409, f"Model '{model_id}' is not running")
 
-    await _supervisor.stop_model(model_id)
-    await _arbiter.release(model_id)
-    await _db.update_status(model_id, ModelStatus.AVAILABLE)
+    await supervisor.stop_model(model_id)
+    await arbiter.release(model_id)
+    await db.update_status(model_id, ModelStatus.AVAILABLE)
     invalidate_health_cache()
     return {"status": "stopped", "model_id": model_id}
 
 
 @router.post("/models/{model_id}/restart")
-async def restart_model(model_id: str):
-    model = await _db.get_model(model_id)
+async def restart_model(
+    model_id: str,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    arbiter: Arbiter = Depends(get_arbiter),
+    config: StackConfig = Depends(get_config),
+):
+    model = await db.get_model(model_id)
     if not model:
         raise HTTPException(404, f"Model '{model_id}' not found")
 
     if model.status == ModelStatus.RUNNING:
-        await _supervisor.stop_model(model_id)
-        await _arbiter.release(model_id)
-        await _db.update_status(model_id, ModelStatus.AVAILABLE)
+        await supervisor.stop_model(model_id)
+        await arbiter.release(model_id)
+        await db.update_status(model_id, ModelStatus.AVAILABLE)
 
-    return await start_model(model_id)
+    # Start the model with the same logic as start_model
+    return await start_model(model_id, db, arbiter, supervisor, config)
 
 
 @router.post("/evaluate", response_model=EvaluateResponse)
-async def evaluate(request: EvaluateRequest):
-    model = await _db.get_model(request.model_id)
+async def evaluate(
+    request: EvaluateRequest,
+    db: Database = Depends(get_db),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
+    model = await db.get_model(request.model_id)
     if not model:
         raise HTTPException(404, f"Model '{request.model_id}' not found")
 
-    all_models = await _db.list_models()
-    result = _arbiter.evaluate(model, all_models)
+    all_models = await db.list_models()
+    result = arbiter.evaluate(model, all_models)
 
     return EvaluateResponse(
         feasible=result["feasible"],
@@ -336,22 +368,26 @@ async def evaluate(request: EvaluateRequest):
 
 
 @router.post("/plan", response_model=PlanResponse)
-async def create_plan(request: PlanRequest):
+async def create_plan(
+    request: PlanRequest,
+    db: Database = Depends(get_db),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     plan_id = str(uuid.uuid4())[:8]
     total_required = 0
 
     for action in request.actions:
         if action.get("action") == "start":
-            model = await _db.get_model(action["model_id"])
+            model = await db.get_model(action["model_id"])
             if model:
                 total_required += model.estimated_vram
 
     plan = {
         "plan_id": plan_id,
         "actions": request.actions,
-        "feasible": total_required <= _arbiter.free_for_models,
+        "feasible": total_required <= arbiter.free_for_models,
         "required_memory_gb": round(total_required / (1024**3), 1),
-        "available_memory_gb": round(_arbiter.free_for_models / (1024**3), 1),
+        "available_memory_gb": round(arbiter.free_for_models / (1024**3), 1),
     }
     _pending_plans[plan_id] = plan
 
@@ -359,7 +395,13 @@ async def create_plan(request: PlanRequest):
 
 
 @router.post("/execute")
-async def execute_plan(request: ExecuteRequest):
+async def execute_plan(
+    request: ExecuteRequest,
+    db: Database = Depends(get_db),
+    arbiter: Arbiter = Depends(get_arbiter),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+):
     plan = _pending_plans.pop(request.plan_id, None)
     if not plan:
         raise HTTPException(404, f"Plan '{request.plan_id}' not found")
@@ -368,12 +410,14 @@ async def execute_plan(request: ExecuteRequest):
     for action in plan["actions"]:
         try:
             if action["action"] == "start":
-                await start_model(action["model_id"])
+                # Inline the start logic with dependencies
+                result = await start_model(action["model_id"], db, arbiter, supervisor, config)
                 results.append(
                     {"model_id": action["model_id"], "status": "started"}
                 )
             elif action["action"] == "stop":
-                await stop_model(action["model_id"])
+                # Inline the stop logic with dependencies
+                result = await stop_model(action["model_id"], db, supervisor, arbiter)
                 results.append(
                     {"model_id": action["model_id"], "status": "stopped"}
                 )
@@ -386,7 +430,7 @@ async def execute_plan(request: ExecuteRequest):
                 }
             )
 
-    await _db.log_activity(
+    await db.log_activity(
         "system",
         "Plan executed",
         description=f"{len(plan['actions'])} actions, {sum(1 for r in results if r.get('status') == 'error')} errors",
@@ -398,8 +442,11 @@ async def execute_plan(request: ExecuteRequest):
 
 
 @router.get("/models/{model_id}/vllm-stats", response_model=VllmStats | None)
-async def get_vllm_stats(model_id: str):
-    model = await _db.get_model(model_id)
+async def get_vllm_stats(
+    model_id: str,
+    db: Database = Depends(get_db),
+):
+    model = await db.get_model(model_id)
     if not model:
         raise HTTPException(404, f"Model '{model_id}' not found")
     if model.status != ModelStatus.RUNNING or model.backend.value != "vllm":
@@ -409,8 +456,11 @@ async def get_vllm_stats(model_id: str):
 
 
 @router.get("/models/{model_id}/request-log", response_model=list[RequestLogEntry])
-async def get_request_log(model_id: str):
-    model = await _db.get_model(model_id)
+async def get_request_log(
+    model_id: str,
+    db: Database = Depends(get_db),
+):
+    model = await db.get_model(model_id)
     if not model:
         raise HTTPException(404, f"Model '{model_id}' not found")
     if model.backend.value != "vllm":
@@ -426,8 +476,10 @@ async def get_request_log(model_id: str):
 
 
 @router.post("/registry/scan")
-async def trigger_scan():
-    discovered = await _registry.scan_all()
+async def trigger_scan(
+    registry: Registry = Depends(get_registry),
+):
+    discovered = await registry.scan_all()
     return {"scanned": len(discovered), "models": [m.id for m in discovered]}
 
 
@@ -436,8 +488,9 @@ async def get_activities(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     type: str | None = Query(default=None),
+    db: Database = Depends(get_db),
 ):
-    activities = await _db.get_activities(limit=limit, offset=offset, activity_type=type)
+    activities = await db.get_activities(limit=limit, offset=offset, activity_type=type)
     return [ActivityEntry(**a) for a in activities]
 
 
@@ -447,62 +500,76 @@ _CONFIG_PATH = "config.yaml"
 
 
 @router.get("/system/config", response_model=ConfigResponse)
-async def get_config():
+async def get_config_endpoint(
+    config: StackConfig = Depends(get_config),
+):
     """Return the current configuration with secrets masked."""
-    return config_to_dict(_config, mask_secrets=True)
+    return config_to_dict(config, mask_secrets=True)
 
 
 @router.patch("/system/config")
-async def update_config(data: ConfigUpdateRequest):
+async def update_config(
+    data: ConfigUpdateRequest,
+    config: StackConfig = Depends(get_config),
+    db: Database = Depends(get_db),
+):
     """Update safe configuration fields and persist to disk atomically."""
     if data.memory is not None:
-        _config.memory.system_reserved_gb = data.memory.system_reserved_gb
-        _config.memory.stack_overhead_gb = data.memory.stack_overhead_gb
-        _config.memory.scan_interval_s = data.memory.scan_interval_s
+        config.memory.system_reserved_gb = data.memory.system_reserved_gb
+        config.memory.stack_overhead_gb = data.memory.stack_overhead_gb
+        config.memory.scan_interval_s = data.memory.scan_interval_s
 
     if data.registry is not None:
         # Validate watched_paths to prevent path traversal attacks
         validated_paths = []
         from pathlib import Path as _P
         default_models_root = _P.home() / "models"
-        
+
         for path_str in data.registry.watched_paths:
             try:
                 path = _P(path_str)
                 # Resolve to normalize any .. components
                 resolved = path.resolve()
-                
+
                 # Check for explicit path traversal in original string
                 if ".." in path.as_posix().split("/"):
                     raise ValueError(f"Path traversal detected: '{path_str}' contains '..'")
-                
+
                 # Ensure path is within allowed directory (user's models folder or system)
                 # Allow both user's models directory and absolute paths that don't traverse
                 if resolved.exists():
                     # If it's under the default models root, ensure it stays there
                     if str(resolved).startswith(str(default_models_root)):
-                        if not resolved.is_relative_to(default_models_root):
-                            raise ValueError(f"Path '{resolved}' escapes models root via symlink")
-                
+                        # Resolve canonical path to detect symlink bypass attempts
+                        try:
+                            canonical = resolved.resolve(strict=True)
+                            # Verify both the resolved path AND its canonical form stay within bounds
+                            if not resolved.is_relative_to(default_models_root):
+                                raise ValueError(f"Path '{resolved}' escapes models root")
+                            if not canonical.is_relative_to(default_models_root):
+                                raise ValueError(f"Path '{resolved}' escapes models root via symlink")
+                        except (OSError, ValueError) as e:
+                            raise ValueError(f"Path validation failed for '{resolved}': {e}")
+
                 validated_paths.append(str(resolved))
                 logger.debug(f"Validated registry path: {resolved}")
             except (OSError, ValueError) as e:
                 logger.warning(f"Invalid registry path '{path_str}': {e}")
                 raise HTTPException(
-                    400, 
+                    400,
                     detail=f"Invalid watched path '{path_str}': {e}"
                 )
-        
-        _config.registry.watched_paths = validated_paths
-        _config.registry.scan_interval_s = data.registry.scan_interval_s
+
+        config.registry.watched_paths = validated_paths
+        config.registry.scan_interval_s = data.registry.scan_interval_s
 
     if data.builtin_services is not None:
         from stack.config import BuiltinService
-        _config.builtin_services = [BuiltinService(**s.model_dump()) for s in data.builtin_services]
+        config.builtin_services = [BuiltinService(**s.model_dump()) for s in data.builtin_services]
 
-    save_config(_config, _CONFIG_PATH)
+    save_config(config, _CONFIG_PATH)
 
-    await _db.log_activity(
+    await db.log_activity(
         "system",
         "Configuration updated",
         description="Settings saved via the Settings UI",
@@ -510,32 +577,34 @@ async def update_config(data: ConfigUpdateRequest):
         metadata={"fields": [k for k, v in data.model_dump().items() if v is not None]},
     )
 
-    return {"status": "ok", "config": config_to_dict(_config, mask_secrets=True)}
+    return {"status": "ok", "config": config_to_dict(config, mask_secrets=True)}
 
 
 @router.post("/system/config/reload")
-async def reload_config():
+async def reload_config(
+    config: StackConfig = Depends(get_config),
+    db: Database = Depends(get_db),
+):
     """Reload configuration from disk, replacing the in-memory config."""
-    global _config
     new_cfg = load_config(_CONFIG_PATH)
     # Copy mutable fields into the existing config object so all modules
-    # holding a reference to _config see the updates.
-    _config.server = new_cfg.server
-    _config.memory = new_cfg.memory
-    _config.registry = new_cfg.registry
-    _config.model_defaults = new_cfg.model_defaults
-    _config.model_overrides = new_cfg.model_overrides
-    _config.builtin_services = new_cfg.builtin_services
-    _config.api_keys = new_cfg.api_keys
+    # holding a reference to config see the updates.
+    config.server = new_cfg.server
+    config.memory = new_cfg.memory
+    config.registry = new_cfg.registry
+    config.model_defaults = new_cfg.model_defaults
+    config.model_overrides = new_cfg.model_overrides
+    config.builtin_services = new_cfg.builtin_services
+    config.api_keys = new_cfg.api_keys
 
-    await _db.log_activity(
+    await db.log_activity(
         "system",
         "Configuration reloaded from disk",
         description="Full reload triggered via the Settings UI",
         status="info",
     )
 
-    return {"status": "ok", "config": config_to_dict(_config, mask_secrets=True)}
+    return {"status": "ok", "config": config_to_dict(config, mask_secrets=True)}
 
 
 @router.get("/docs")

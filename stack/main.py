@@ -21,7 +21,7 @@ from stack.core.request_context import request_id
 from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.server.api.auth import init_auth
-from stack.server.api.system import router as system_router, init_system, system_status
+from stack.server.api.system import router as system_router, system_status
 from stack.server.api.services import router as services_router, init_services, _register_services
 from stack.server.api.voice import router as voice_router, init_voice
 from stack.server.api.voice_presets import router as voice_presets_router, _voices_dir
@@ -35,6 +35,7 @@ from stack.server.api.image_api import init_image_api, router as image_api_route
 from stack.server.api.templates import router as templates_router, init_templates
 from stack.server.api.conversations import router as conversations_router, init_conversations
 from stack.server.api.help import help_endpoint
+from stack.server.api.metrics import router as metrics_router, init_metrics
 from stack.server.ws.handler import ConnectionManager, StateBroadcaster
 
 logger = logging.getLogger("stack")
@@ -110,7 +111,7 @@ async def lifespan(app: FastAPI):
     await supervisor.start_monitor()
 
     registry = Registry(config, db)
-    init_system(arbiter, supervisor, registry, db, config)
+    # init_system removed - dependencies now handled via Depends()
     init_services(supervisor, config, db)
 
     # Wire db into supervisor for reconciliation and crash recovery
@@ -128,6 +129,7 @@ async def lifespan(app: FastAPI):
     init_music_api(supervisor, db, config, arbiter)
     init_image_api(supervisor, db, config, arbiter)
     init_auth(config.api_keys)
+    init_metrics(supervisor, db, arbiter)
 
     app.state.arbiter = arbiter
     app.state.supervisor = supervisor
@@ -207,6 +209,7 @@ app.include_router(image_api_router)
 app.include_router(templates_router, prefix="/api/v1")
 app.include_router(conversations_router, prefix="/api/v1")
 app.include_router(voice_api_router)
+app.include_router(metrics_router, prefix="/api/v1")
 
 # LLM proxy — forwards /api/v1/llm/* to the LLM proxy on port 8000
 _LLM_PROXY_URL = "http://127.0.0.1:8000"
@@ -270,6 +273,47 @@ async def llm_proxy(request: Request, path: str):
         return Response(content="LLM proxy timeout", status_code=504)
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    # Validate Origin header to prevent CSRF attacks
+    origin = ws.headers.get("origin")
+    if origin:
+        # Check against allowed CORS origins
+        allowed_origins = _cors_cfg.server.cors_origins
+        origin_valid = False
+        for allowed in allowed_origins:
+            if allowed == "*" or origin == allowed:
+                origin_valid = True
+                break
+        if not origin_valid:
+            await ws.close(code=1008, reason="Invalid Origin")
+            return
+
+    # Accept connection first (required for token extraction)
+    await ws.accept()
+
+    # Extract API key from query params or header
+    api_key = ws.query_params.get("api_key", "")
+    if not api_key:
+        # Try Authorization header
+        auth_header = ws.headers.get("authorization", "")
+        if auth_header.startswith("Bearer "):
+            api_key = auth_header[7:]
+
+    # If keys are configured, validate the key
+    from stack.server.api.auth import _hashed_keys, _verify_api_key
+    if _hashed_keys and api_key:
+        valid = False
+        for hashed in _hashed_keys.values():
+            if _verify_api_key(api_key, hashed):
+                valid = True
+                break
+        if not valid:
+            await ws.close(code=1008, reason="Invalid API key")
+            return
+    elif _hashed_keys and not api_key:
+        # Keys configured but none provided
+        await ws.close(code=1008, reason="API key required")
+        return
+
     manager = ws.app.state.ws_manager
     await manager.connect(ws)
     try:
