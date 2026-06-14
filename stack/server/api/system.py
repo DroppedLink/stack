@@ -38,7 +38,7 @@ from stack.models import (
     Capabilities,
     HardwareInfo,
 )
-from stack.server.api.services import _get_builtin_service
+from stack.server.api.services import _get_builtin_service as _get_builtin_service_from_config
 from stack.server.dependencies import (
     get_db,
     get_arbiter,
@@ -287,7 +287,7 @@ async def start_model(
     )
 
     try:
-        svc = _get_builtin_service(model_id)
+        svc = _get_builtin_service_from_config(model_id, config)
         if svc:
             info = await supervisor.start_service(svc, model.estimated_vram)
         else:

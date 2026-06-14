@@ -22,7 +22,7 @@ from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.server.api.auth import init_auth
 from stack.server.api.system import router as system_router, system_status
-from stack.server.api.services import router as services_router, init_services, _register_services
+from stack.server.api.services import router as services_router, _register_services
 from stack.server.api.voice import router as voice_router, init_voice
 from stack.server.api.voice_presets import router as voice_presets_router, _voices_dir
 from stack.server.api.voice_history import router as voice_history_router
@@ -35,7 +35,13 @@ from stack.server.api.image_api import init_image_api, router as image_api_route
 from stack.server.api.templates import router as templates_router, init_templates
 from stack.server.api.conversations import router as conversations_router, init_conversations
 from stack.server.api.help import help_endpoint
-from stack.server.api.metrics import router as metrics_router, init_metrics
+try:
+    from stack.server.api.metrics import router as metrics_router, init_metrics
+    _METRICS_AVAILABLE = True
+except ImportError:
+    _METRICS_AVAILABLE = False
+    metrics_router = None
+    init_metrics = None
 from stack.server.ws.handler import ConnectionManager, StateBroadcaster
 
 logger = logging.getLogger("stack")
@@ -112,7 +118,9 @@ async def lifespan(app: FastAPI):
 
     registry = Registry(config, db)
     # init_system removed - dependencies now handled via Depends()
-    init_services(supervisor, config, db)
+    # init_services removed - now using dependency injection in endpoints
+
+    # Wire db into supervisor for reconciliation and crash recovery
 
     # Wire db into supervisor for reconciliation and crash recovery
     supervisor.set_db(db)
@@ -129,7 +137,8 @@ async def lifespan(app: FastAPI):
     init_music_api(supervisor, db, config, arbiter)
     init_image_api(supervisor, db, config, arbiter)
     init_auth(config.api_keys)
-    init_metrics(supervisor, db, arbiter)
+    if init_metrics:
+        init_metrics(supervisor, db, arbiter)
 
     app.state.arbiter = arbiter
     app.state.supervisor = supervisor
@@ -160,7 +169,7 @@ async def lifespan(app: FastAPI):
     logger.info("Discovered %d models", len(discovered))
 
     logger.info("Registering builtin services...")
-    await _register_services()
+    await _register_services(config, db)
     logger.info("Registered %d services", len(config.builtin_services))
 
     yield
@@ -209,7 +218,8 @@ app.include_router(image_api_router)
 app.include_router(templates_router, prefix="/api/v1")
 app.include_router(conversations_router, prefix="/api/v1")
 app.include_router(voice_api_router)
-app.include_router(metrics_router, prefix="/api/v1")
+if metrics_router:
+    app.include_router(metrics_router, prefix="/api/v1")
 
 # LLM proxy — forwards /api/v1/llm/* to the LLM proxy on port 8000
 _LLM_PROXY_URL = "http://127.0.0.1:8000"
