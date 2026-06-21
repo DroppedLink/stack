@@ -11,7 +11,10 @@ class ConnectionManager:
         self.connections: list[WebSocket] = []
 
     async def connect(self, ws: WebSocket):
-        await ws.accept()
+        # The caller (websocket_endpoint) already calls ws.accept() before its
+        # origin/API-key validation, so we must NOT accept again here — a second
+        # accept raises 'Expected ASGI message "websocket.send" or
+        # "websocket.close", but got "websocket.accept"' and drops the client.
         self.connections.append(ws)
         logger.info("WebSocket client connected (%d total)", len(self.connections))
 
