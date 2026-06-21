@@ -1,6 +1,16 @@
 server:
   host: "0.0.0.0"
   port: 8080
+  # Origins allowed for CORS and the WebSocket Origin check (exact
+  # scheme://host:port match). Primary access is the spark01 Tailscale host;
+  # both the direct :8080 and Tailscale-Serve HTTPS variants are listed.
+  cors_origins:
+    - "http://localhost:5173"
+    - "http://localhost:8080"
+    - "http://127.0.0.1:5173"
+    - "http://127.0.0.1:8080"
+    - "http://spark01.badger-eel.ts.net:8080"
+    - "https://spark01.badger-eel.ts.net"
 
 memory:
   system_reserved_gb: 8
