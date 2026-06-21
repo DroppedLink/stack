@@ -23,6 +23,7 @@ from stack.config import StackConfig
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
 from stack.core.image_cache import image_cache
+from stack.core.paths import GENERATIONS_DIR, assert_within
 from stack.core.request_context import request_id
 from stack.core.supervisor import Supervisor
 from stack.database import Database
@@ -51,7 +52,7 @@ _MAX_CONCURRENT_GENERATIONS = 2
 _generation_lock = asyncio.Lock()
 
 # Thumbnail cache directory
-_THUMBNAIL_DIR = Path("generations/thumbnails")
+_THUMBNAIL_DIR = GENERATIONS_DIR / "thumbnails"
 _THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
 
 _SERVICE_ID = "flux-klein"
@@ -89,7 +90,7 @@ def _schedule_generation_task(gen_id: str, config: ImageConfig, delay: float):
                     await _db.update_image_generation_status(gen_id, "failed", scheduled_for=None)
                     return
 
-                gen_dir = Path("generations")
+                gen_dir = GENERATIONS_DIR
                 req_id = request_id.get()
                 await _run_generation(gen_id, config, gen_dir, endpoint, req_id)
         except Exception as e:
@@ -317,7 +318,7 @@ async def generate_image(data: ImageGenerateRequest):
         },
     )
 
-    gen_dir = Path("generations")
+    gen_dir = GENERATIONS_DIR
     gen_dir.mkdir(exist_ok=True)
 
     # Track latency metrics
@@ -365,7 +366,10 @@ async def get_generation_image(
     if not gen.image_paths or index < 0 or index >= len(gen.image_paths):
         raise HTTPException(404, "Image not found")
 
-    path = Path(gen.image_paths[index])
+    try:
+        path = assert_within(GENERATIONS_DIR, Path(gen.image_paths[index]))
+    except ValueError:
+        raise HTTPException(404, "Image file not found")
     if not path.exists():
         raise HTTPException(404, "Image file not found")
 
@@ -439,7 +443,10 @@ async def get_generation_thumbnail(gen_id: str, index: int):
     if not gen.image_paths or index < 0 or index >= len(gen.image_paths):
         raise HTTPException(404, "Image not found")
 
-    path = Path(gen.image_paths[index])
+    try:
+        path = assert_within(GENERATIONS_DIR, Path(gen.image_paths[index]))
+    except ValueError:
+        raise HTTPException(404, "Image file not found")
     if not path.exists():
         raise HTTPException(404, "Image file not found")
 
@@ -491,7 +498,7 @@ async def generate_image_batch(data: list[ImageGenerateRequest]):
         raise HTTPException(503, f"{_SERVICE_ID} service failed to start")
 
     results = []
-    gen_dir = Path("generations")
+    gen_dir = GENERATIONS_DIR
     gen_dir.mkdir(exist_ok=True)
 
     for req in data:
@@ -818,9 +825,12 @@ async def delete_history(gen_id: str):
     gen = await _db.get_image_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
-    # Delete all image files
+    # Delete all image files (only those confined to the generations dir).
     for image_path in gen.image_paths:
-        p = Path(image_path)
+        try:
+            p = assert_within(GENERATIONS_DIR, Path(image_path))
+        except ValueError:
+            continue
         if p.exists():
             p.unlink()
     # Delete thumbnails

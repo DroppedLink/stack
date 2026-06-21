@@ -23,6 +23,7 @@ from stack.config import StackConfig
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
 from stack.core.image_cache import image_cache
+from stack.core.paths import GENERATIONS_DIR, assert_within
 from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.models import ImageConfig, ImageGeneration, LoRAModel
@@ -175,7 +176,7 @@ async def external_generate(req: ExternalGenerateRequest):
     generation = await _db.save_image_generation(req.config)
 
     # Start generation in background
-    gen_dir = Path("generations")
+    gen_dir = GENERATIONS_DIR
     gen_dir.mkdir(exist_ok=True)
 
     task = asyncio.create_task(
@@ -211,7 +212,10 @@ async def get_generation_image(
     if not gen.image_paths or index < 0 or index >= len(gen.image_paths):
         raise HTTPException(404, "Image not found")
 
-    path = Path(gen.image_paths[index])
+    try:
+        path = assert_within(GENERATIONS_DIR, Path(gen.image_paths[index]))
+    except ValueError:
+        raise HTTPException(404, "Image file not found")
     if not path.exists():
         raise HTTPException(404, "Image file not found")
 
@@ -289,7 +293,7 @@ async def external_generate_batch(req: ExternalBatchRequest):
         raise HTTPException(503, f"{_SERVICE_ID} service is not running")
 
     results = []
-    gen_dir = Path("generations")
+    gen_dir = GENERATIONS_DIR
     gen_dir.mkdir(exist_ok=True)
 
     for config in req.generations:

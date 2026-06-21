@@ -18,6 +18,7 @@ from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel, Field
 
 from stack.config import StackConfig
+from stack.core.paths import GENERATIONS_DIR, assert_within
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
 from stack.core.audio_processor import convert_format, generate_waveform_png, normalize_volume, apply_fade
@@ -329,7 +330,7 @@ async def external_generate(req: ExternalGenerateRequest):
     generation = await _db.save_music_generation(req.config)
 
     # Start generation in background
-    gen_dir = Path("generations")
+    gen_dir = GENERATIONS_DIR
     gen_dir.mkdir(exist_ok=True)
 
     task = asyncio.create_task(
@@ -364,7 +365,10 @@ async def get_generation_audio(
     if not gen.audio_path:
         raise HTTPException(404, "Audio not yet available")
 
-    path = Path(gen.audio_path)
+    try:
+        path = assert_within(GENERATIONS_DIR, Path(gen.audio_path))
+    except ValueError:
+        raise HTTPException(404, "Audio file not found")
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
 
@@ -412,11 +416,14 @@ async def get_generation_waveform(gen_id: str):
     if not gen.audio_path:
         raise HTTPException(404, "Audio not yet available")
 
-    path = Path(gen.audio_path)
+    try:
+        path = assert_within(GENERATIONS_DIR, Path(gen.audio_path))
+    except ValueError:
+        raise HTTPException(404, "Audio file not found")
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
 
-    waveform_dir = Path("generations/waveforms")
+    waveform_dir = GENERATIONS_DIR / "waveforms"
     waveform_dir.mkdir(parents=True, exist_ok=True)
     waveform_path = waveform_dir / f"{gen_id}.png"
 
@@ -463,7 +470,7 @@ async def external_generate_batch(req: ExternalBatchRequest):
         raise HTTPException(503, "ACE-Step service is not running")
 
     results = []
-    gen_dir = Path("generations")
+    gen_dir = GENERATIONS_DIR
     gen_dir.mkdir(exist_ok=True)
 
     for config in req.generations:

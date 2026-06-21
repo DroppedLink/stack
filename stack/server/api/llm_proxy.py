@@ -306,4 +306,7 @@ async def shutdown():
 
 if __name__ == "__main__":
     logger.info("Stack LLM Proxy on port %d -> %s", PROXY_PORT, VLLM_BASE_URL)
-    uvicorn.run(app, host="0.0.0.0", port=PROXY_PORT)
+    # Bind to loopback only: the proxy is reached via the main app on
+    # 127.0.0.1:8000 and exposes unauthenticated request-log previews, so it
+    # must not be directly reachable from other hosts.
+    uvicorn.run(app, host=os.environ.get("LLM_PROXY_HOST", "127.0.0.1"), port=PROXY_PORT)

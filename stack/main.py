@@ -1,5 +1,6 @@
 import json
 import logging
+import posixpath
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -231,6 +232,13 @@ _llm_client: httpx.AsyncClient | None = None
 
 @app.api_route("/api/v1/llm/{path:path}", methods=["GET", "POST", "OPTIONS"])
 async def llm_proxy(request: Request, path: str):
+    # Security: never expose the LLM proxy's request log (prompt/response
+    # previews) through the public app. The proxy's /requests endpoint is
+    # unauthenticated; a generic 404 avoids confirming it exists. Normalize the
+    # same way the httpx forwarder will (it collapses dot-segments) so a crafted
+    # path like "v1/../requests" cannot slip past this guard.
+    if posixpath.normpath("/" + path).lstrip("/") == "requests":
+        return _error_json(404, "not_found", "Not found")
     global _llm_client
     if _llm_client is None:
         _llm_client = httpx.AsyncClient(
@@ -312,13 +320,13 @@ async def websocket_endpoint(ws: WebSocket):
             api_key = auth_header[7:]
 
     # If keys are configured, validate the key (mirrors require_api_key)
-    from stack.server.api.auth import _valid_keys
+    from stack.server.api.auth import _valid_keys, key_is_valid
     if _valid_keys:
         if not api_key:
             # Keys configured but none provided
             await ws.close(code=1008, reason="API key required")
             return
-        if api_key not in _valid_keys:
+        if not key_is_valid(api_key):
             await ws.close(code=1008, reason="Invalid API key")
             return
 

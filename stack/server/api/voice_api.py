@@ -13,6 +13,7 @@ from stack.config import StackConfig
 from stack.server.api.voice import MAX_AUDIO_SIZE, MAX_TEXT_SIZE, normalize_tts_text
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
+from stack.core.paths import safe_join
 from stack.server.api.auth import require_api_key
 
 router = APIRouter(prefix="/api/v1/voice/external", dependencies=[Depends(require_api_key)])
@@ -119,10 +120,13 @@ async def external_synthesize(req: SynthesizeRequest):
             if not preset:
                 raise HTTPException(404, f"Preset '{req.preset_id}' not found")
             ref_text = preset.get("ref_text", "")
-            audio_path = _voices_dir / preset["file"]
+            try:
+                audio_path = safe_join(_voices_dir, preset["file"])
+            except ValueError:
+                raise HTTPException(400, "Invalid preset audio path")
             if audio_path.exists():
                 ref_audio_bytes = audio_path.read_bytes()
-                ref_audio_filename = preset["file"]
+                ref_audio_filename = audio_path.name
 
     data = {
         "text": text,
@@ -214,10 +218,13 @@ async def external_synthesize_stream(req: SynthesizeRequest):
             if not preset:
                 raise HTTPException(404, f"Preset '{req.preset_id}' not found")
             ref_text = preset.get("ref_text", "")
-            audio_path = _voices_dir / preset["file"]
+            try:
+                audio_path = safe_join(_voices_dir, preset["file"])
+            except ValueError:
+                raise HTTPException(400, "Invalid preset audio path")
             if audio_path.exists():
                 ref_audio_bytes = audio_path.read_bytes()
-                ref_audio_filename = preset["file"]
+                ref_audio_filename = audio_path.name
 
     data = {
         "text": text,

@@ -28,6 +28,7 @@ from stack.core.audio_processor import (
 from stack.core.lyrics_normalizer import normalize_lyrics
 from stack.core.music_cache import music_cache
 from stack.core.music_queue import music_queue
+from stack.core.paths import GENERATIONS_DIR, assert_within
 from stack.core.request_context import request_id
 from stack.core.supervisor import Supervisor
 from stack.database import Database
@@ -58,7 +59,7 @@ _MAX_CONCURRENT_GENERATIONS = 2
 _generation_lock = asyncio.Lock()
 
 # Waveform cache directory
-_WAVEFORM_DIR = Path("generations/waveforms")
+_WAVEFORM_DIR = GENERATIONS_DIR / "waveforms"
 _WAVEFORM_DIR.mkdir(parents=True, exist_ok=True)
 
 _MODEL_NAME = "Intel/Qwen3.5-122B-A10B-int4-AutoRound"
@@ -169,7 +170,7 @@ def _schedule_generation_task(gen_id: str, config: MusicConfig, delay: float):
                     await _db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
                     return
 
-                gen_dir = Path("generations")
+                gen_dir = GENERATIONS_DIR
                 req_id = request_id.get()
                 await _run_generation(gen_id, config, gen_dir, endpoint, req_id)
         except Exception as e:
@@ -391,7 +392,7 @@ async def generate_music(data: MusicGenerateRequest):
         metadata={"gen_id": generation.id, "genre": config.genre, "duration": config.duration},
     )
 
-    gen_dir = Path("generations")
+    gen_dir = GENERATIONS_DIR
     gen_dir.mkdir(exist_ok=True)
 
     # Track latency metrics
@@ -437,7 +438,10 @@ async def get_generation_audio(
         raise HTTPException(404, "Generation not found")
     if not gen.audio_path:
         raise HTTPException(404, "Audio not yet available")
-    path = Path(gen.audio_path)
+    try:
+        path = assert_within(GENERATIONS_DIR, Path(gen.audio_path))
+    except ValueError:
+        raise HTTPException(404, "Audio file not found")
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
 
@@ -491,7 +495,10 @@ async def get_generation_waveform(gen_id: str):
         raise HTTPException(404, "Generation not found")
     if not gen.audio_path:
         raise HTTPException(404, "Audio not yet available")
-    path = Path(gen.audio_path)
+    try:
+        path = assert_within(GENERATIONS_DIR, Path(gen.audio_path))
+    except ValueError:
+        raise HTTPException(404, "Audio file not found")
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
 
@@ -540,7 +547,7 @@ async def generate_music_batch(data: list[MusicGenerateRequest]):
         raise HTTPException(503, "ACE-Step service failed to start")
 
     results = []
-    gen_dir = Path("generations")
+    gen_dir = GENERATIONS_DIR
     gen_dir.mkdir(exist_ok=True)
 
     for req in data:
@@ -913,8 +920,12 @@ async def delete_history(gen_id: str):
     if not gen:
         raise HTTPException(404, "Generation not found")
     if gen.audio_path:
-        p = Path(gen.audio_path)
-        if p.exists():
+        # Only unlink paths confined to the generations dir (fail safe).
+        try:
+            p = assert_within(GENERATIONS_DIR, Path(gen.audio_path))
+        except ValueError:
+            p = None
+        if p and p.exists():
             p.unlink()
     await _db.delete_music_generation(gen_id)
     return {"status": "ok"}
@@ -924,6 +935,8 @@ async def delete_history(gen_id: str):
 
 _SAMPLES_DIR = Path(__file__).resolve().parent.parent.parent.parent / "samples"
 _samples_lock = asyncio.Lock()
+_ALLOWED_SAMPLE_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".m4a"}
+MAX_AUDIO_SIZE = 50 * 1024 * 1024
 
 
 def _samples_manifest_path() -> Path:
@@ -952,10 +965,14 @@ async def upload_sample(name: str = Form(...), audio: UploadFile = File(...)):
     _SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
     import uuid as _uuid
     sample_id = str(_uuid.uuid4())[:8]
-    ext = Path(audio.filename or "audio.mp3").suffix or ".mp3"
+    ext = (Path(audio.filename or "audio.mp3").suffix or ".mp3").lower()
+    if ext not in _ALLOWED_SAMPLE_EXTS:
+        raise HTTPException(400, f"Unsupported audio format '{ext}'. Allowed: {', '.join(sorted(_ALLOWED_SAMPLE_EXTS))}")
     filename = f"{sample_id}{ext}"
     dest = _SAMPLES_DIR / filename
-    content = await audio.read()
+    content = await audio.read(MAX_AUDIO_SIZE + 1)
+    if len(content) > MAX_AUDIO_SIZE:
+        raise HTTPException(413, f"Audio file exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
     temp_dest = dest.with_suffix(dest.suffix + ".tmp")
     try:
         temp_dest.write_bytes(content)
@@ -1193,44 +1210,61 @@ async def _execute_tool(name: str, arguments_json: str) -> str:
     return f"Unknown tool: {name}"
 
 
-_BLOCKED_NETWORKS = [
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("169.254.0.0/16"),
-]
+def _is_blocked_address(addr) -> bool:
+    """Block any non-globally-routable resolved address.
+
+    ipaddress.is_global covers loopback, private (RFC1918), link-local,
+    reserved, and unspecified (0.0.0.0 / ::) ranges in one check — a superset of
+    a hand-maintained deny list. IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1) is
+    normalized to its IPv4 form first so it cannot smuggle a loopback target.
+    """
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return not addr.is_global
 
 
-def _resolve_url(url: str) -> tuple[bool, str | None]:
-    """Check if a URL targets a private network and return the resolved IP.
+# Only plain web schemes/ports are permitted. The default port depends on the
+# scheme; an explicit port that is not the scheme default is rejected.
+_ALLOWED_SCHEME_PORTS = {"http": 80, "https": 443}
 
-    Returns (is_private, resolved_ip). If is_private is True, the URL should be blocked.
+
+async def _resolve_url(url: str) -> tuple[bool, str | None, int | None]:
+    """Check if a URL targets a private network and return the resolved IP/port.
+
+    Returns (is_private, resolved_ip, port). If is_private is True, the URL
+    should be blocked. ``port`` is the validated port to connect to.
     """
     import socket
     try:
         parsed = urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in _ALLOWED_SCHEME_PORTS:
+            return True, None, None
+        default_port = _ALLOWED_SCHEME_PORTS[scheme]
+        # parsed.port may raise ValueError on a malformed port; it is accessed
+        # inside this try/except so it fails closed.
+        port = parsed.port if parsed.port is not None else default_port
+        if port != default_port:
+            # Reject any explicit port that is not the scheme's web default.
+            return True, None, None
         hostname = parsed.hostname
         if not hostname:
-            return True, None
+            return True, None, None
         if hostname.lower() in ("localhost", "localhost.localdomain"):
-            return True, None
-        resolved = socket.getaddrinfo(hostname, parsed.port or 80, proto=socket.IPPROTO_TCP)
+            return True, None, None
+        loop = asyncio.get_running_loop()
+        resolved = await loop.run_in_executor(
+            None,
+            lambda: socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP),
+        )
         for family, _type, _proto, _canon, sockaddr in resolved:
             addr = ipaddress.ip_address(sockaddr[0])
-            for network in _BLOCKED_NETWORKS:
-                if addr in network:
-                    return True, None
-            return False, str(addr)
+            if _is_blocked_address(addr):
+                return True, None, None
+            return False, str(addr), port
     except (socket.gaierror, ValueError, OSError):
-        return True, None
-    return True, None
-
-
-def _is_private_url(url: str) -> bool:
-    is_private, _ = _resolve_url(url)
-    return is_private
+        return True, None, None
+    return True, None, None
 
 
 async def _tool_web_search(query: str) -> str:
@@ -1250,27 +1284,40 @@ async def _tool_web_search(query: str) -> str:
 
 
 async def _tool_web_scrape(url: str, selector: str | None = None) -> str:
-    is_private, resolved_ip = _resolve_url(url)
-    if is_private:
-        return "Error: URL targets a private/internal network"
-    parsed = urlparse(url)
-    # Use the resolved IP directly to prevent DNS rebinding
-    safe_url = parsed._replace(netloc=f"{resolved_ip}:{parsed.port or 80}").geturl()
-    async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+    current_url = url
+    # follow_redirects=False: every hop is re-validated through _resolve_url so a
+    # public host cannot 30x-redirect us into an internal target (which would
+    # bypass the private-IP / port allow-list checks).
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
         try:
-            resp = await client.get(
-                safe_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (compatible; Stack/1.0)",
-                    "Host": parsed.hostname,
-                },
-            )
-            text = resp.text[:10000]
-            clean = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL)
-            clean = re.sub(r"<style[^>]*>.*?</style>", "", clean, flags=re.DOTALL)
-            clean = re.sub(r"<[^>]+>", "\n", clean)
-            clean = re.sub(r"\n\s*\n", "\n", clean)
-            clean = re.sub(r"^\s+", "", clean, flags=re.MULTILINE)
-            return clean.strip()[:5000]
+            for _ in range(5):
+                is_private, resolved_ip, port = await _resolve_url(current_url)
+                if is_private:
+                    return "Error: URL targets a private/internal network"
+                parsed = urlparse(current_url)
+                hostname = parsed.hostname or ""
+                # Bracket IPv6 literals for a well-formed Host header.
+                host_header = f"[{hostname}]" if ":" in hostname else hostname
+                # Connect to the validated, resolved IP to prevent DNS rebinding.
+                ip_netloc = f"[{resolved_ip}]" if ":" in resolved_ip else resolved_ip
+                safe_url = parsed._replace(netloc=f"{ip_netloc}:{port}").geturl()
+                resp = await client.get(
+                    safe_url,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (compatible; Stack/1.0)",
+                        "Host": host_header,
+                    },
+                )
+                if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
+                    current_url = str(httpx.URL(current_url).join(resp.headers["location"]))
+                    continue
+                text = resp.text[:10000]
+                clean = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL)
+                clean = re.sub(r"<style[^>]*>.*?</style>", "", clean, flags=re.DOTALL)
+                clean = re.sub(r"<[^>]+>", "\n", clean)
+                clean = re.sub(r"\n\s*\n", "\n", clean)
+                clean = re.sub(r"^\s+", "", clean, flags=re.MULTILINE)
+                return clean.strip()[:5000]
+            return "Error: too many redirects"
         except Exception as e:
             return f"Scrape failed: {e}"

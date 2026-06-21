@@ -5,6 +5,13 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse
 
+from stack.core.paths import safe_join
+
+# Max upload size for preset reference audio. Defined locally (mirrors
+# voice.MAX_AUDIO_SIZE) because voice.py imports helpers from this module, so
+# importing back from voice.py would be a circular import.
+MAX_AUDIO_SIZE = 50 * 1024 * 1024
+
 router = APIRouter()
 
 _logger = logging.getLogger("stack.voice")
@@ -39,10 +46,13 @@ def _load_preset_audio(preset_id: str) -> tuple[bytes, str, str] | None:
     preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
     if not preset:
         return None
-    audio_path = _voices_dir() / preset["file"]
+    try:
+        audio_path = safe_join(_voices_dir(), preset["file"])
+    except ValueError:
+        return None
     if not audio_path.exists():
         return None
-    return (audio_path.read_bytes(), preset["file"], preset.get("ref_text", ""))
+    return (audio_path.read_bytes(), audio_path.name, preset.get("ref_text", ""))
 
 
 def _ambient_dir() -> Path:
@@ -72,10 +82,13 @@ async def get_preset_audio(preset_id: str):
     preset = next((p for p in manifest["presets"] if p["id"] == preset_id), None)
     if not preset:
         raise HTTPException(404, f"Preset '{preset_id}' not found")
-    path = _voices_dir() / preset["file"]
+    try:
+        path = safe_join(_voices_dir(), preset["file"])
+    except ValueError:
+        raise HTTPException(400, "Invalid preset audio path")
     if not path.exists():
         raise HTTPException(404, f"Preset audio file not found")
-    return FileResponse(path, media_type="audio/wav", filename=preset["file"], content_disposition_type="inline")
+    return FileResponse(path, media_type="audio/wav", filename=path.name, content_disposition_type="inline")
 
 
 @router.post("/voice/presets")
@@ -100,8 +113,15 @@ async def create_voice_preset(
         counter += 1
 
     filename = f"preset_{preset_id}.wav"
-    content = await audio.read()
-    (voices_dir / filename).write_bytes(content)
+    content = await audio.read(MAX_AUDIO_SIZE + 1)
+    if len(content) > MAX_AUDIO_SIZE:
+        raise HTTPException(413, f"Audio file exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
+    # preset_id derives from the user-supplied name; contain the write target.
+    try:
+        dest = safe_join(voices_dir, filename)
+    except ValueError:
+        raise HTTPException(400, "Invalid preset name")
+    dest.write_bytes(content)
 
     preset = {
         "id": preset_id,
@@ -125,7 +145,10 @@ async def delete_voice_preset(preset_id: str):
     if not preset:
         raise HTTPException(404, f"Preset '{preset_id}' not found")
 
-    path = _voices_dir() / preset["file"]
+    try:
+        path = safe_join(_voices_dir(), preset["file"])
+    except ValueError:
+        raise HTTPException(400, "Invalid preset audio path")
     if path.exists():
         path.unlink()
 
@@ -162,8 +185,14 @@ async def update_voice_preset(
 
     if audio:
         voices_dir = _voices_dir()
-        content = await audio.read()
-        (voices_dir / preset["file"]).write_bytes(content)
+        content = await audio.read(MAX_AUDIO_SIZE + 1)
+        if len(content) > MAX_AUDIO_SIZE:
+            raise HTTPException(413, f"Audio file exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
+        try:
+            dest = safe_join(voices_dir, preset["file"])
+        except ValueError:
+            raise HTTPException(400, "Invalid preset audio path")
+        dest.write_bytes(content)
 
     _save_manifest(manifest)
     return {"status": "updated", "preset": preset}
