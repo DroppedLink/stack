@@ -8,7 +8,6 @@ from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.main import app
 from stack.models import Backend, ModelInfo, ModelType
-from stack.server.api.system import init_system
 
 
 @pytest.fixture
@@ -24,7 +23,12 @@ async def client(tmp_path):
 
     supervisor = Supervisor(cfg)
     registry = Registry(cfg, db)
-    init_system(arbiter, supervisor, registry, db, cfg)
+
+    app.state.arbiter = arbiter
+    app.state.supervisor = supervisor
+    app.state.registry = registry
+    app.state.db = db
+    app.state.config = cfg
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
@@ -72,8 +76,7 @@ async def test_registry_scan_empty(client):
 
 
 async def test_evaluate_feasible(client):
-    from stack.server.api.system import _db
-    await _db.upsert_model(
+    await app.state.db.upsert_model(
         ModelInfo(
             id="small-model", name="Small", type=ModelType.LLM,
             path="/tmp/m", backend=Backend.VLLM, estimated_vram=10 * (1024**3),

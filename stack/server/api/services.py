@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from stack.config import BuiltinService, StackConfig
 from stack.core.supervisor import Supervisor
 from stack.database import Database
-from stack.models import Backend, CircuitBreakerState, ModelInfo, ModelStatus, ModelType
+from stack.models import Backend, ModelInfo, ModelStatus, ModelType
 from stack.server.dependencies import (
     get_supervisor,
     get_config,
@@ -15,19 +15,6 @@ from stack.server.dependencies import (
 )
 
 router = APIRouter()
-
-# Legacy global state for backward compatibility
-_supervisor: Supervisor | None = None
-_config: StackConfig | None = None
-_db: Database | None = None
-
-
-def init_services(supervisor: Supervisor, config: StackConfig, db: Database):
-    """Initialize services router with dependencies (legacy API)."""
-    global _supervisor, _config, _db
-    _supervisor = supervisor
-    _config = config
-    _db = db
 
 
 def _get_builtin_service(service_id: str, config: StackConfig) -> BuiltinService | None:
@@ -108,23 +95,3 @@ async def service_health(
         raise HTTPException(503, f"Service '{service_id}' runner unreachable")
     except httpx.TimeoutException:
         raise HTTPException(504, f"Service '{service_id}' health check timed out")
-
-
-@router.get("/circuit-breaker", response_model=list[CircuitBreakerState])
-async def list_circuit_breakers(
-    db: Database = Depends(get_db),
-):
-    """List all circuit breaker states. Admin only."""
-    return await db.list_open_circuits()
-
-
-@router.post("/services/{service_id}/reset-circuit")
-async def reset_service_circuit(
-    service_id: str,
-    supervisor: Supervisor = Depends(get_supervisor),
-):
-    """Manually reset circuit breaker for a service. Admin only."""
-    success = await supervisor.reset_circuit_breaker(service_id)
-    if not success:
-        raise HTTPException(status_code=404, detail="Service circuit breaker not found")
-    return {"message": "Circuit breaker reset", "service_id": service_id}

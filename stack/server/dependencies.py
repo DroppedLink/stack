@@ -8,6 +8,7 @@ It replaces the global state pattern with explicit, testable dependencies.
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import AsyncGenerator
 
 from fastapi import Depends
 
@@ -101,65 +102,82 @@ async def get_config() -> StackConfig:
 
 
 # --- Repository Dependencies ---
+#
+# These are `yield`-based dependencies: FastAPI runs the code after `yield`
+# when the request finishes, guaranteeing the per-request connection is closed.
+# Returning the repo directly (without yield) would leak a SQLite connection
+# and a thread-pool slot on every request.
 
 async def get_model_repository(
     db: Database = Depends(get_db),
-) -> ModelRepository:
+) -> AsyncGenerator[ModelRepository, None]:
     """Dependency to get a ModelRepository instance."""
     repo = ModelRepository(db.db_path)
-    if repo._conn is None:
-        await repo.connect()
-    return repo
+    await repo.connect()
+    try:
+        yield repo
+    finally:
+        await repo.close()
 
 
 async def get_generation_repository(
     db: Database = Depends(get_db),
-) -> GenerationRepository:
+) -> AsyncGenerator[GenerationRepository, None]:
     """Dependency to get a GenerationRepository instance."""
     repo = GenerationRepository(db.db_path)
-    if repo._conn is None:
-        await repo.connect()
-    return repo
+    await repo.connect()
+    try:
+        yield repo
+    finally:
+        await repo.close()
 
 
 async def get_pronunciation_repository(
     db: Database = Depends(get_db),
-) -> PronunciationRepository:
+) -> AsyncGenerator[PronunciationRepository, None]:
     """Dependency to get a PronunciationRepository instance."""
     repo = PronunciationRepository(db.db_path)
-    if repo._conn is None:
-        await repo.connect()
-    return repo
+    await repo.connect()
+    try:
+        yield repo
+    finally:
+        await repo.close()
 
 
 async def get_music_preset_repository(
     db: Database = Depends(get_db),
-) -> MusicPresetRepository:
+) -> AsyncGenerator[MusicPresetRepository, None]:
     """Dependency to get a MusicPresetRepository instance."""
     repo = MusicPresetRepository(db.db_path)
-    if repo._conn is None:
-        await repo.connect()
-    return repo
+    await repo.connect()
+    try:
+        yield repo
+    finally:
+        await repo.close()
 
 
 async def get_image_preset_repository(
     db: Database = Depends(get_db),
-) -> ImagePresetRepository:
+) -> AsyncGenerator[ImagePresetRepository, None]:
     """Dependency to get an ImagePresetRepository instance."""
     repo = ImagePresetRepository(db.db_path)
-    if repo._conn is None:
-        await repo.connect()
-    return repo
+    await repo.connect()
+    try:
+        yield repo
+    finally:
+        await repo.close()
 
 
 async def get_conversation_repository(
     db: Database = Depends(get_db),
-) -> ConversationRepository:
+) -> AsyncGenerator[ConversationRepository, None]:
     """Dependency to get a ConversationRepository instance."""
     repo = ConversationRepository(db.db_path)
-    if repo._conn is None:
-        await repo.connect()
-    return repo
+    await repo.connect()
+    try:
+        yield repo
+    finally:
+        await repo.close()
 
 
 # --- Cached Config Dependency ---

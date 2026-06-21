@@ -1,7 +1,7 @@
 # stack/core/repositories/conversation_repository.py
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from stack.core.repositories.base import BaseRepository, QueryBuilder
@@ -71,7 +71,7 @@ class ConversationRepository(BaseRepository):
 
     async def cleanup_old_activities(self, max_age_days: int = 30) -> int:
         """Delete activities older than max_age_days. Returns count deleted."""
-        cutoff = (self._now_iso().replace(tzinfo=None) - timedelta(days=max_age_days)).isoformat()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
         cursor = await self._execute(
             "DELETE FROM activity_log WHERE timestamp < ?",
             (cutoff,)
@@ -82,9 +82,6 @@ class ConversationRepository(BaseRepository):
     async def get_activity_stats(self, days: int = 7) -> dict[str, int]:
         """Get activity statistics for the last N days."""
         builder = QueryBuilder("SELECT type, status, COUNT(*) as count FROM activity_log")
-        date_from = (self._now_iso()[:10] if "T" in self._now_iso() else self._now_iso())
-        # Simplify date calculation
-        from datetime import datetime, timezone
         cutoff_dt = datetime.now(timezone.utc) - timedelta(days=days)
         date_from = cutoff_dt.isoformat()[:10]
         builder.where_date_range("timestamp", date_from=date_from)

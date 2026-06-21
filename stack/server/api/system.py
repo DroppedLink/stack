@@ -45,8 +45,6 @@ from stack.server.dependencies import (
     get_supervisor,
     get_registry,
     get_config,
-    get_model_repository,
-    get_conversation_repository,
 )
 
 router = APIRouter()

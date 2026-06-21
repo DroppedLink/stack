@@ -152,7 +152,10 @@ async def lifespan(app: FastAPI):
     app.state.broadcaster = broadcaster
 
     async def state_provider():
-        status = await system_status()
+        # Call the endpoint coroutine directly with explicit instances —
+        # FastAPI's Depends() defaults are only resolved through the request
+        # pipeline, so they must be supplied here.
+        status = await system_status(db=db, arbiter=arbiter, supervisor=supervisor)
         payload = status.model_dump()
         # Include full model list so the frontend doesn't need to poll
         try:
@@ -308,21 +311,16 @@ async def websocket_endpoint(ws: WebSocket):
         if auth_header.startswith("Bearer "):
             api_key = auth_header[7:]
 
-    # If keys are configured, validate the key
-    from stack.server.api.auth import _hashed_keys, _verify_api_key
-    if _hashed_keys and api_key:
-        valid = False
-        for hashed in _hashed_keys.values():
-            if _verify_api_key(api_key, hashed):
-                valid = True
-                break
-        if not valid:
+    # If keys are configured, validate the key (mirrors require_api_key)
+    from stack.server.api.auth import _valid_keys
+    if _valid_keys:
+        if not api_key:
+            # Keys configured but none provided
+            await ws.close(code=1008, reason="API key required")
+            return
+        if api_key not in _valid_keys:
             await ws.close(code=1008, reason="Invalid API key")
             return
-    elif _hashed_keys and not api_key:
-        # Keys configured but none provided
-        await ws.close(code=1008, reason="API key required")
-        return
 
     manager = ws.app.state.ws_manager
     await manager.connect(ws)

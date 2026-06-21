@@ -7,7 +7,6 @@ from stack.core.registry import Registry
 from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.main import app
-from stack.server.api.system import init_system
 
 
 @pytest.fixture
@@ -23,7 +22,6 @@ async def client(tmp_path):
 
     supervisor = Supervisor(cfg)
     registry = Registry(cfg, db)
-    init_system(arbiter, supervisor, registry, db, cfg)
 
     app.state.arbiter = arbiter
     app.state.supervisor = supervisor
