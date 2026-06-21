@@ -23,7 +23,14 @@ def _get_builtin_service(service_id: str, config: StackConfig) -> BuiltinService
     )
 
 
-def _get_service_endpoint(service_id: str, supervisor: Supervisor) -> str | None:
+def _get_service_endpoint(service_id: str, supervisor: Supervisor | None = None) -> str | None:
+    if supervisor is None:
+        # Legacy callers (voice/music/image routers) call this with only the
+        # service id; fall back to the app-wide supervisor instance.
+        from stack.main import app
+        supervisor = getattr(app.state, "supervisor", None)
+    if supervisor is None:
+        return None
     info = supervisor.get_info(service_id)
     if info and info.process.returncode is None:
         return f"http://localhost:{info.port}"
