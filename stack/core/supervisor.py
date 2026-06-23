@@ -390,6 +390,7 @@ class Supervisor:
     ) -> ProcessInfo:
         profile = get_profile(model.backend)
         port = await self._resolve_port(model.id)
+        await self._reap_port_zombies(port)
         spec = profile.build_launch_command(model, port, mem_budget, self.config)
 
         logger.info("Starting %s: %s", model.id, " ".join(spec.command))
@@ -398,6 +399,9 @@ class Supervisor:
             *spec.command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            # Own process group so stop_model's killpg reaches the whole tree —
+            # and never the supervisor's own group (which would kill stack.main).
+            preexec_fn=os.setpgrp,
         )
 
         info = ProcessInfo(
@@ -554,6 +558,15 @@ class Supervisor:
 
         pid = info.process.pid
         pgid = self._get_pgid(pid)
+        # Safety: never signal our own process group — that would take down the
+        # supervisor (stack.main) and every service. Can happen for an adopted
+        # process or one launched without its own group; fall back to the PID.
+        if pgid is not None and pgid == os.getpgrp():
+            logger.warning(
+                "%s shares the supervisor's process group (pgid %d); signaling "
+                "the process directly instead of the group", model_id, pgid,
+            )
+            pgid = None
         logger.info("Stopping %s (PID %d, PGID %d)", model_id, pid, pgid or 0)
 
         # Try graceful shutdown — kill the process group to catch children
