@@ -33,16 +33,9 @@ from stack.server.api.music import router as music_router, init_music, _start_sc
 from stack.server.api.music_api import init_music_api, router as music_api_router
 from stack.server.api.image import router as image_router, init_image, _start_scheduled_checker as _start_image_scheduled_checker
 from stack.server.api.image_api import init_image_api, router as image_api_router
-from stack.server.api.templates import router as templates_router, init_templates
-from stack.server.api.conversations import router as conversations_router, init_conversations
+from stack.server.api.templates import router as templates_router
+from stack.server.api.conversations import router as conversations_router
 from stack.server.api.help import help_endpoint
-try:
-    from stack.server.api.metrics import router as metrics_router, init_metrics
-    _METRICS_AVAILABLE = True
-except ImportError:
-    _METRICS_AVAILABLE = False
-    metrics_router = None
-    init_metrics = None
 from stack.server.ws.handler import ConnectionManager, StateBroadcaster
 
 logger = logging.getLogger("stack")
@@ -132,14 +125,10 @@ async def lifespan(app: FastAPI):
     await _start_scheduled_checker()
     init_image(supervisor, config, db, arbiter)
     await _start_image_scheduled_checker()
-    init_templates(db)
-    init_conversations(db)
     init_voice_api(supervisor, db, _voices_dir(), config, arbiter)
     init_music_api(supervisor, db, config, arbiter)
     init_image_api(supervisor, db, config, arbiter)
     init_auth(config.api_keys)
-    if init_metrics:
-        init_metrics(supervisor, db, arbiter)
 
     app.state.arbiter = arbiter
     app.state.supervisor = supervisor
@@ -222,8 +211,6 @@ app.include_router(image_api_router)
 app.include_router(templates_router, prefix="/api/v1")
 app.include_router(conversations_router, prefix="/api/v1")
 app.include_router(voice_api_router)
-if metrics_router:
-    app.include_router(metrics_router, prefix="/api/v1")
 
 # LLM proxy — forwards /api/v1/llm/* to the LLM proxy on port 8000
 _LLM_PROXY_URL = "http://127.0.0.1:8000"
@@ -256,7 +243,7 @@ async def llm_proxy(request: Request, path: str):
     # path like "v1/../requests" cannot slip past this guard.
     if posixpath.normpath("/" + path).lstrip("/") == "requests":
         return _error_json(404, "not_found", "Not found")
-    global _llm_client
+    global _llm_client, _llm_model_id
     if _llm_client is None:
         _llm_client = httpx.AsyncClient(
             base_url=_LLM_PROXY_URL,
@@ -289,6 +276,10 @@ async def llm_proxy(request: Request, path: str):
                 method=request.method, url=target_url, headers=headers, content=body,
             )
             resp = await _llm_client.send(req, stream=True)
+            if resp.status_code == 404:
+                # The served model id may have changed (vLLM restarted/swapped);
+                # drop the cache so the next request re-fetches it.
+                _llm_model_id = None
 
             async def generate():
                 try:
@@ -306,6 +297,9 @@ async def llm_proxy(request: Request, path: str):
             resp = await _llm_client.request(
                 method=request.method, url=target_url, headers=headers, content=body,
             )
+            if resp.status_code == 404:
+                # Served model id may have changed; drop cache to re-fetch next call.
+                _llm_model_id = None
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,

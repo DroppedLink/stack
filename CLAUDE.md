@@ -40,14 +40,8 @@ Tests use `pytest-asyncio` with `asyncio_mode = "auto"` — async test functions
 - **Registry** — Auto-discovers models by scanning watched paths from config.yaml.
 - **Health** — `/healthz` endpoint checking arbiter, supervisor, and database subsystems. Returns 503 during shutdown.
 - **Profiles** — Backend-specific launch profiles (vLLM, llama.cpp, diffusers, etc.) that compute memory requirements and CLI args.
-- **Repositories** (`stack/core/repositories/`) — Database access layer with domain-specific repositories:
-  - `BaseRepository` — Connection management and query builder utilities
-  - `ModelRepository` — Model registry operations
-  - `GenerationRepository` — Voice generation history
-  - `PronunciationRepository` — Pronunciation dictionary
-  - `MusicPresetRepository` — Music presets
-  - `ImagePresetRepository` — Image presets
-  - `ConversationRepository` — Activity logging
+
+Data access goes through the single `Database` class (`stack/database.py`, aiosqlite), injected into routers via `Depends(get_db)`. (An earlier per-domain `stack/core/repositories/` layer was scaffolded but never wired up and has been removed.)
 
 **API layer** (`stack/server/api/`): FastAPI routers using dependency injection via `stack/server/dependencies.py`. Each router declares its dependencies via FastAPI's `Depends()` for testability and clarity. Key routers:
 - `system.py` — System status, memory, model info (uses DI)
@@ -57,7 +51,7 @@ Tests use `pytest-asyncio` with `asyncio_mode = "auto"` — async test functions
 - `llm_proxy.py` — Reverse proxy to vLLM on port 8000 (handles SSE streaming)
 - `voice_api.py` — External API with key-based auth
 
-**Dependency Injection** (`stack/server/dependencies.py`): Provides dependency functions like `get_db()`, `get_arbiter()`, `get_supervisor()`, `get_config()`, and repository getters. Replaces global state pattern for better testability.
+**Dependency Injection** (`stack/server/dependencies.py`): Provides dependency functions like `get_db()`, `get_arbiter()`, `get_supervisor()`, `get_config()`. Replaces the global state pattern for better testability.
 
 **Runners** (`stack/runners/`): Subprocess wrappers for each AI backend (vLLM, F5-TTS, Whisper, ACE-Step). Each is a standalone HTTP server that the supervisor manages as a child process.
 
@@ -104,8 +98,8 @@ async def my_endpoint(
     pass
 ```
 
-**Completed:** `system.py`, `services.py`  
-**In Progress:** `voice.py`, `music.py`, `image.py`, other routers
+**Completed:** `system.py`, `services.py`, `conversations.py`, `templates.py`  
+**Remaining (legacy `init_*()` globals):** `voice.py`, `voice_history.py`, `voice_batch.py`, `music.py`, `image.py`, and the external `*_api.py` routers. Note `music.py`/`image.py` run background scheduler tasks that touch `_db`/`_supervisor` outside request scope — those must read singletons from `app.state` (Depends only works inside request handlers), so they're the last/trickiest to migrate.
 
 To migrate a router:
 1. Add dependency imports from `stack.server.dependencies`
