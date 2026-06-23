@@ -228,6 +228,23 @@ if metrics_router:
 # LLM proxy — forwards /api/v1/llm/* to the LLM proxy on port 8000
 _LLM_PROXY_URL = "http://127.0.0.1:8000"
 _llm_client: httpx.AsyncClient | None = None
+_llm_model_id: str | None = None
+
+
+async def _get_served_model() -> str | None:
+    """The model id vLLM actually serves (cached), used to translate a client's
+    'default'/empty model so OpenAI-style chat works without knowing the id."""
+    global _llm_model_id
+    if _llm_model_id:
+        return _llm_model_id
+    try:
+        resp = await _llm_client.get("/v1/models", timeout=10)
+        data = resp.json().get("data", [])
+        if data:
+            _llm_model_id = data[0].get("id")
+    except Exception:
+        pass
+    return _llm_model_id
 
 
 @app.api_route("/api/v1/llm/{path:path}", methods=["GET", "POST", "OPTIONS"])
@@ -252,13 +269,19 @@ async def llm_proxy(request: Request, path: str):
     if body:
         try:
             parsed = json.loads(body)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
             is_stream = parsed.get("stream", False)
-        except json.JSONDecodeError:
-            # Malformed JSON - pass through as-is, let upstream handle it
-            pass
-        except TypeError:
-            # body is not JSON-decodable (e.g., None) - pass through
-            pass
+            # vLLM only knows its real model id; translate a "default"/empty
+            # model so the dashboard (and any OpenAI client) can chat.
+            if parsed.get("model") in (None, "", "default"):
+                served = await _get_served_model()
+                if served:
+                    parsed["model"] = served
+                    body = json.dumps(parsed).encode("utf-8")
+                    # Body changed — drop content-length so httpx recomputes it.
+                    headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
 
     try:
         if is_stream:
