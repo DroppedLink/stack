@@ -12,7 +12,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
 
 from stack.config import StackConfig
@@ -44,15 +44,20 @@ from stack.models import (
     LoRAModel,
 )
 from stack.server.api.services import _get_service_endpoint
+from stack.server.dependencies import (
+    _get_arbiter,
+    _get_config,
+    _get_db,
+    _get_supervisor,
+    get_arbiter,
+    get_config,
+    get_db,
+    get_supervisor,
+)
 
 logger = logging.getLogger("stack.music")
 
 router = APIRouter()
-
-_supervisor: Supervisor | None = None
-_config: StackConfig | None = None
-_db: Database | None = None
-_arbiter: Arbiter | None = None
 
 _running_generations: set[asyncio.Task] = set()
 _MAX_CONCURRENT_GENERATIONS = 2
@@ -138,36 +143,35 @@ When ready, output a tagged JSON block:
 - You can use "lora_name" to apply a style model (LoRA adapter) for specific musical styles. Set it to the LoRA name and optionally adjust "lora_strength" (0.0-1.0, default 1.0). When suggesting a LoRA, explain what style it adds."""
 
 
-def init_music(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):
-    global _supervisor, _config, _db, _arbiter
-    _supervisor = supervisor
-    _config = config
-    _db = db
-    _arbiter = arbiter
+def init_music(*args, **kwargs):  # back-compat no-op; deps come via Depends()/app.state
+    pass
 
 
 def _schedule_generation_task(gen_id: str, config: MusicConfig, delay: float):
     """Create a background task that waits `delay` seconds then runs a generation."""
 
     async def _run_scheduled():
+        db = _get_db()
+        if db is None:
+            return
         try:
             await asyncio.sleep(delay)
             # Check if still scheduled (not cancelled)
-            gen = await _db.get_music_generation(gen_id)
+            gen = await db.get_music_generation(gen_id)
             if gen and gen.status == "scheduled":
                 # Auto-start ACE-Step if needed
                 success, _, err = await ensure_service_running(
-                    "ace-step", _supervisor, _db, _config, _arbiter,
+                    "ace-step", _get_supervisor(), db, _get_config(), _get_arbiter(),
                 )
                 if not success:
                     logger.error("Failed to start ACE-Step for scheduled generation: %s", err)
-                    await _db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
+                    await db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
                     return
 
                 endpoint = _get_service_endpoint("ace-step")
                 if not endpoint:
                     logger.error("ACE-Step service not available for scheduled generation")
-                    await _db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
+                    await db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
                     return
 
                 gen_dir = GENERATIONS_DIR
@@ -175,7 +179,7 @@ def _schedule_generation_task(gen_id: str, config: MusicConfig, delay: float):
                 await _run_generation(gen_id, config, gen_dir, endpoint, req_id)
         except Exception as e:
             logger.error("Scheduled generation failed for %s: %s", gen_id, e)
-            await _db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
+            await db.update_music_generation_status(gen_id, "failed", scheduled_for=None)
 
     task = asyncio.create_task(_run_scheduled())
 
@@ -195,8 +199,11 @@ async def _start_scheduled_checker():
     - If scheduled_for is in the past, execute immediately.
     - If in the future, re-schedule with asyncio.sleep.
     """
+    db = _get_db()
+    if db is None:
+        return
     try:
-        scheduled = await _db.get_scheduled_music_generations()
+        scheduled = await db.get_scheduled_music_generations()
         if not scheduled:
             return
 
@@ -293,28 +300,28 @@ async def list_loras(limit: int = 50, offset: int = 0):
 
 
 @router.get("/music/presets")
-async def list_presets(limit: int = 50, offset: int = 0):
-    return await _db.list_music_presets(limit=limit, offset=offset)
+async def list_presets(limit: int = 50, offset: int = 0, db: Database = Depends(get_db)):
+    return await db.list_music_presets(limit=limit, offset=offset)
 
 
 @router.post("/music/presets")
-async def create_preset(data: MusicPresetCreateRequest):
-    preset = await _db.save_music_preset(data.name, data.config)
+async def create_preset(data: MusicPresetCreateRequest, db: Database = Depends(get_db)):
+    preset = await db.save_music_preset(data.name, data.config)
     return {"status": "ok", "preset": preset}
 
 
 @router.patch("/music/presets/{preset_id}")
-async def update_preset(preset_id: str, data: MusicPresetUpdateRequest):
-    preset = await _db.get_music_preset(preset_id)
+async def update_preset(preset_id: str, data: MusicPresetUpdateRequest, db: Database = Depends(get_db)):
+    preset = await db.get_music_preset(preset_id)
     if not preset:
         raise HTTPException(404, "Preset not found")
-    updated = await _db.update_music_preset(preset_id, name=data.name, config=data.config)
+    updated = await db.update_music_preset(preset_id, name=data.name, config=data.config)
     return {"status": "ok", "preset": updated}
 
 
 @router.delete("/music/presets/{preset_id}")
-async def delete_preset(preset_id: str):
-    await _db.delete_music_preset(preset_id)
+async def delete_preset(preset_id: str, db: Database = Depends(get_db)):
+    await db.delete_music_preset(preset_id)
     return {"status": "ok"}
 
 
@@ -322,7 +329,13 @@ async def delete_preset(preset_id: str):
 
 
 @router.post("/music/generate")
-async def generate_music(data: MusicGenerateRequest):
+async def generate_music(
+    data: MusicGenerateRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    stack_config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     config = data.config
 
     # Check cache for deterministic generations (with seed)
@@ -345,13 +358,13 @@ async def generate_music(data: MusicGenerateRequest):
             logger.info("Music cache hit for config with seed=%s", seed)
             # Verify the cached file still exists
             if Path(cached_path).exists():
-                gen = await _db.get_music_generation(cached_gen)
+                gen = await db.get_music_generation(cached_gen)
                 if gen:
                     return {"status": "completed", "id": cached_gen, "cached": True, "generation": gen}
 
     # Auto-start ACE-Step if needed
     success, was_running, err = await ensure_service_running(
-        "ace-step", _supervisor, _db, _config, _arbiter,
+        "ace-step", supervisor, db, stack_config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -366,7 +379,7 @@ async def generate_music(data: MusicGenerateRequest):
             queue_id = music_queue.enqueue(config, priority=0)
             queue_position = music_queue.get_position(queue_id)
             estimated_wait = music_queue.get_estimated_wait(queue_id)
-            await _db.log_activity(
+            await db.log_activity(
                 "generation",
                 f"Music generation queued: {config.title or 'Untitled'}",
                 description=f"Position: {queue_position}, ETA: {estimated_wait:.0f}s",
@@ -381,9 +394,9 @@ async def generate_music(data: MusicGenerateRequest):
                 "estimated_wait_seconds": estimated_wait,
             }
 
-    generation = await _db.save_music_generation(config)
+    generation = await db.save_music_generation(config)
 
-    await _db.log_activity(
+    await db.log_activity(
         "generation",
         f"Music generation started: {config.title or 'Untitled'}",
         description=f"Genre: {config.genre or 'N/A'}, Duration: {config.duration}s",
@@ -420,8 +433,8 @@ async def generate_music(data: MusicGenerateRequest):
 
 
 @router.get("/music/generate/{gen_id}")
-async def get_generation_status(gen_id: str):
-    gen = await _db.get_music_generation(gen_id)
+async def get_generation_status(gen_id: str, db: Database = Depends(get_db)):
+    gen = await db.get_music_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     return gen
@@ -431,9 +444,10 @@ async def get_generation_status(gen_id: str):
 async def get_generation_audio(
     gen_id: str,
     output_format: str = Query(default="mp3", description="Audio format: wav, mp3, ogg, flac"),
+    db: Database = Depends(get_db),
 ):
     """Get generation audio with format conversion and Range header support."""
-    gen = await _db.get_music_generation(gen_id)
+    gen = await db.get_music_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     if not gen.audio_path:
@@ -488,9 +502,9 @@ async def get_generation_audio(
 
 
 @router.get("/music/generate/{gen_id}/waveform")
-async def get_generation_waveform(gen_id: str):
+async def get_generation_waveform(gen_id: str, db: Database = Depends(get_db)):
     """Get waveform visualization as PNG."""
-    gen = await _db.get_music_generation(gen_id)
+    gen = await db.get_music_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     if not gen.audio_path:
@@ -527,7 +541,13 @@ async def get_generation_waveform(gen_id: str):
 
 
 @router.post("/music/generate/batch")
-async def generate_music_batch(data: list[MusicGenerateRequest]):
+async def generate_music_batch(
+    data: list[MusicGenerateRequest],
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    stack_config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     """Generate multiple music tracks in batch."""
     if not data:
         raise HTTPException(400, "Empty batch request")
@@ -537,7 +557,7 @@ async def generate_music_batch(data: list[MusicGenerateRequest]):
 
     # Auto-start ACE-Step if needed
     success, was_running, err = await ensure_service_running(
-        "ace-step", _supervisor, _db, _config, _arbiter,
+        "ace-step", supervisor, db, stack_config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -552,7 +572,7 @@ async def generate_music_batch(data: list[MusicGenerateRequest]):
 
     for req in data:
         config = req.config
-        generation = await _db.save_music_generation(config)
+        generation = await db.save_music_generation(config)
         results.append({"id": generation.id, "status": "started"})
 
         # Capture request ID for propagation
@@ -570,7 +590,7 @@ async def generate_music_batch(data: list[MusicGenerateRequest]):
 
         task.add_done_callback(_on_task_done)
 
-    await _db.log_activity(
+    await db.log_activity(
         "generation",
         f"Batch music generation started: {len(data)} tracks",
         description=f"Batch of {len(data)} generations",
@@ -586,6 +606,7 @@ async def generate_music_batch(data: list[MusicGenerateRequest]):
 async def schedule_music_generation(
     data: MusicGenerateRequest,
     scheduled_for: str = Query(..., description="ISO 8601 timestamp for scheduled generation"),
+    db: Database = Depends(get_db),
 ):
     """Schedule a music generation for a future time."""
     try:
@@ -601,7 +622,7 @@ async def schedule_music_generation(
 
     # Create a generation record with status "scheduled" and persist the scheduled_for time
     scheduled_for_iso = scheduled_time.isoformat()
-    generation = await _db.save_music_generation(config, scheduled_for=scheduled_for_iso)
+    generation = await db.save_music_generation(config, scheduled_for=scheduled_for_iso)
 
     # Calculate delay in seconds
     delay = (scheduled_time - now).total_seconds()
@@ -609,7 +630,7 @@ async def schedule_music_generation(
     # Schedule the task
     _schedule_generation_task(generation.id, config, delay)
 
-    await _db.log_activity(
+    await db.log_activity(
         "generation",
         f"Music generation scheduled: {config.title or 'Untitled'}",
         description=f"Scheduled for {scheduled_for}",
@@ -671,6 +692,7 @@ async def _run_generation(
     # Track latency
     generation_start = time.monotonic()
     queue_latency = (generation_start - queued_at) if queued_at else 0
+    db = _get_db()
 
     try:
         await asyncio.wait_for(
@@ -679,8 +701,8 @@ async def _run_generation(
         )
     except asyncio.TimeoutError:
         logger.error("Music generation timed out for %s", gen_id)
-        await _db.update_music_generation_status(gen_id, "failed")
-        await _db.log_activity(
+        await db.update_music_generation_status(gen_id, "failed")
+        await db.log_activity(
             "generation",
             "Music generation timed out",
             description=f"Generation {gen_id} exceeded 600s timeout",
@@ -694,8 +716,8 @@ async def _run_generation(
         )
     except Exception as e:
         logger.error("Music generation failed for %s: %s", gen_id, e)
-        await _db.update_music_generation_status(gen_id, "failed")
-        await _db.log_activity(
+        await db.update_music_generation_status(gen_id, "failed")
+        await db.log_activity(
             "generation",
             "Music generation failed",
             description=str(e)[:200],
@@ -722,8 +744,9 @@ async def _run_generation_inner(
         queue_latency: Time spent in queue (seconds)
     """
     generation_start = time.monotonic()
+    db = _get_db()
     try:
-        await _db.update_music_generation_status(gen_id, "generating")
+        await db.update_music_generation_status(gen_id, "generating")
 
         caption = _build_acestep_caption(config)
         bpm = int(config.tempo) if config.tempo.isdigit() else 120
@@ -777,7 +800,7 @@ async def _run_generation_inner(
 
             if resp.status_code != 200:
                 logger.error("ACE-Step runner returned %d for %s: %s", resp.status_code, gen_id, resp.text[:200])
-                await _db.update_music_generation_status(gen_id, "failed")
+                await db.update_music_generation_status(gen_id, "failed")
                 return
 
             body = resp.json()
@@ -785,13 +808,13 @@ async def _run_generation_inner(
 
             if not files:
                 logger.error("No files in ACE-Step response for %s", gen_id)
-                await _db.update_music_generation_status(gen_id, "failed")
+                await db.update_music_generation_status(gen_id, "failed")
                 return
 
             src_path = Path(files[0])
             if not src_path.exists():
                 logger.error("Output file not found: %s", src_path)
-                await _db.update_music_generation_status(gen_id, "failed")
+                await db.update_music_generation_status(gen_id, "failed")
                 return
 
             output_path = gen_dir / f"{gen_id}.mp3"
@@ -832,8 +855,8 @@ async def _run_generation_inner(
                 "total_latency_seconds": round(total_latency, 2),
             }
 
-            await _db.update_music_generation_status(gen_id, "completed", str(output_path))
-            await _db.log_activity(
+            await db.update_music_generation_status(gen_id, "completed", str(output_path))
+            await db.log_activity(
                 "generation",
                 f"Music generation completed: {config.title or 'Untitled'}",
                 description=f"Genre: {config.genre or 'N/A'}, Duration: {config.duration}s, Time: {total_latency:.1f}s",
@@ -870,7 +893,7 @@ async def _run_generation_inner(
 
     except Exception as e:
         logger.error("Music generation failed for %s: %s", gen_id, e)
-        await _db.update_music_generation_status(gen_id, "failed")
+        await db.update_music_generation_status(gen_id, "failed")
 
 
 # --- History ---
@@ -886,10 +909,11 @@ async def list_history(
     date_to: str | None = Query(None, description="ISO date end (YYYY-MM-DD)"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    db: Database = Depends(get_db),
 ):
     """List music generations with SQL-level search and filter support."""
     tag_list = [t.strip() for t in tags.split(",")] if tags else None
-    return await _db.list_music_generations(
+    return await db.list_music_generations(
         starred_only=bool(starred),
         limit=limit,
         offset=offset,
@@ -902,11 +926,11 @@ async def list_history(
 
 
 @router.patch("/music/history/{gen_id}")
-async def update_history(gen_id: str, data: MusicHistoryUpdateRequest):
-    gen = await _db.get_music_generation(gen_id)
+async def update_history(gen_id: str, data: MusicHistoryUpdateRequest, db: Database = Depends(get_db)):
+    gen = await db.get_music_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
-    await _db.update_music_generation(
+    await db.update_music_generation(
         gen_id,
         starred=data.starred,
         tags=data.tags,
@@ -915,8 +939,8 @@ async def update_history(gen_id: str, data: MusicHistoryUpdateRequest):
 
 
 @router.delete("/music/history/{gen_id}")
-async def delete_history(gen_id: str):
-    gen = await _db.get_music_generation(gen_id)
+async def delete_history(gen_id: str, db: Database = Depends(get_db)):
+    gen = await db.get_music_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     if gen.audio_path:
@@ -927,7 +951,7 @@ async def delete_history(gen_id: str):
             p = None
         if p and p.exists():
             p.unlink()
-    await _db.delete_music_generation(gen_id)
+    await db.delete_music_generation(gen_id)
     return {"status": "ok"}
 
 

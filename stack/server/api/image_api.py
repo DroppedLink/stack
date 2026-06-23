@@ -33,26 +33,17 @@ from stack.server.api.image import (
     _run_generation,
 )
 from stack.server.api.services import _get_service_endpoint
+from stack.server.dependencies import get_arbiter, get_config, get_db, get_supervisor
 
 logger = logging.getLogger("stack.image_api")
 
 router = APIRouter(prefix="/api/v1/image/external", dependencies=[Depends(require_api_key)])
 
-# These are set by init_image_api
-_supervisor = None
-_db = None
-_config = None
-_arbiter = None
-
 _SERVICE_ID = "ernie-image"
 
 
-def init_image_api(supervisor, db, config=None, arbiter=None):
-    global _supervisor, _db, _config, _arbiter
-    _supervisor = supervisor
-    _db = db
-    _config = config
-    _arbiter = arbiter
+def init_image_api(*args, **kwargs):  # back-compat no-op; deps come via Depends()
+    pass
 
 
 
@@ -138,15 +129,20 @@ async def list_loras():
 
 
 @router.post("/generate")
-async def external_generate(req: ExternalGenerateRequest):
+async def external_generate(
+    req: ExternalGenerateRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    stack_config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     """Generate images with the given configuration."""
-    # Auto-start flux-klein if needed
-    if _config and _arbiter:
-        success, _was_running, err = await ensure_service_running(
-            _SERVICE_ID, _supervisor, _db, _config, _arbiter,
-        )
-        if not success:
-            raise HTTPException(503, err)
+    # Auto-start the image service if needed
+    success, _was_running, err = await ensure_service_running(
+        _SERVICE_ID, supervisor, db, stack_config, arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
 
     endpoint = _get_service_endpoint(_SERVICE_ID)
     if not endpoint:
@@ -168,12 +164,12 @@ async def external_generate(req: ExternalGenerateRequest):
         if cached:
             cached_gen, cached_path = cached
             if Path(cached_path).exists():
-                gen = await _db.get_image_generation(cached_gen)
+                gen = await db.get_image_generation(cached_gen)
                 if gen:
                     return {"id": cached_gen, "status": "completed", "cached": True}
 
     # Create generation in database
-    generation = await _db.save_image_generation(req.config)
+    generation = await db.save_image_generation(req.config)
 
     # Start generation in background
     gen_dir = GENERATIONS_DIR
@@ -191,9 +187,9 @@ async def external_generate(req: ExternalGenerateRequest):
 
 
 @router.get("/generate/{gen_id}")
-async def get_generation(gen_id: str):
+async def get_generation(gen_id: str, db: Database = Depends(get_db)):
     """Get status of a generation."""
-    gen = await _db.get_image_generation(gen_id)
+    gen = await db.get_image_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     return gen
@@ -204,9 +200,10 @@ async def get_generation_image(
     gen_id: str,
     index: int,
     format: str = Query(default="", description="Output format: png, jpeg, webp"),
+    db: Database = Depends(get_db),
 ):
     """Get image from a generation with format conversion."""
-    gen = await _db.get_image_generation(gen_id)
+    gen = await db.get_image_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     if not gen.image_paths or index < 0 or index >= len(gen.image_paths):
@@ -272,7 +269,13 @@ async def get_generation_image(
 
 
 @router.post("/generate/batch")
-async def external_generate_batch(req: ExternalBatchRequest):
+async def external_generate_batch(
+    req: ExternalBatchRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    stack_config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     """Generate multiple images in batch."""
     if not req.generations:
         raise HTTPException(400, "Empty batch request")
@@ -280,13 +283,12 @@ async def external_generate_batch(req: ExternalBatchRequest):
     if len(req.generations) > 10:
         raise HTTPException(400, "Maximum batch size is 10")
 
-    # Auto-start flux-klein if needed
-    if _config and _arbiter:
-        success, _was_running, err = await ensure_service_running(
-            _SERVICE_ID, _supervisor, _db, _config, _arbiter,
-        )
-        if not success:
-            raise HTTPException(503, err)
+    # Auto-start the image service if needed
+    success, _was_running, err = await ensure_service_running(
+        _SERVICE_ID, supervisor, db, stack_config, arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
 
     endpoint = _get_service_endpoint(_SERVICE_ID)
     if not endpoint:
@@ -297,7 +299,7 @@ async def external_generate_batch(req: ExternalBatchRequest):
     gen_dir.mkdir(exist_ok=True)
 
     for config in req.generations:
-        generation = await _db.save_image_generation(config)
+        generation = await db.save_image_generation(config)
         results.append({"id": generation.id, "status": "started"})
 
         task = asyncio.create_task(
@@ -320,9 +322,10 @@ async def list_history(
     date_to: str | None = Query(None, description="ISO date end (YYYY-MM-DD)"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    db: Database = Depends(get_db),
 ):
     """List image generations with SQL-level search and filter support."""
-    return await _db.list_image_generations(
+    return await db.list_image_generations(
         starred_only=bool(starred),
         limit=limit,
         offset=offset,

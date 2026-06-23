@@ -24,15 +24,15 @@ from stack.database import Database
 from stack.server.api.auth import init_auth
 from stack.server.api.system import router as system_router, system_status
 from stack.server.api.services import router as services_router, _register_services
-from stack.server.api.voice import router as voice_router, init_voice
-from stack.server.api.voice_presets import router as voice_presets_router, _voices_dir
+from stack.server.api.voice import router as voice_router
+from stack.server.api.voice_presets import router as voice_presets_router
 from stack.server.api.voice_history import router as voice_history_router
 from stack.server.api.voice_batch import router as voice_batch_router
-from stack.server.api.voice_api import init_voice_api, router as voice_api_router
-from stack.server.api.music import router as music_router, init_music, _start_scheduled_checker
-from stack.server.api.music_api import init_music_api, router as music_api_router
-from stack.server.api.image import router as image_router, init_image, _start_scheduled_checker as _start_image_scheduled_checker
-from stack.server.api.image_api import init_image_api, router as image_api_router
+from stack.server.api.voice_api import router as voice_api_router
+from stack.server.api.music import router as music_router, _start_scheduled_checker
+from stack.server.api.music_api import router as music_api_router
+from stack.server.api.image import router as image_router, _start_scheduled_checker as _start_image_scheduled_checker
+from stack.server.api.image_api import router as image_api_router
 from stack.server.api.templates import router as templates_router
 from stack.server.api.conversations import router as conversations_router
 from stack.server.api.help import help_endpoint
@@ -120,21 +120,21 @@ async def lifespan(app: FastAPI):
     supervisor.set_db(db)
     await supervisor.reconcile()
 
-    init_voice(supervisor, config, db, arbiter)
-    init_music(supervisor, config, db, arbiter)
-    await _start_scheduled_checker()
-    init_image(supervisor, config, db, arbiter)
-    await _start_image_scheduled_checker()
-    init_voice_api(supervisor, db, _voices_dir(), config, arbiter)
-    init_music_api(supervisor, db, config, arbiter)
-    init_image_api(supervisor, db, config, arbiter)
-    init_auth(config.api_keys)
-
+    # Publish singletons to app.state BEFORE starting schedulers or serving:
+    # request handlers resolve these via Depends(), and background tasks
+    # (the scheduled-generation checkers, generation jobs) read them from
+    # app.state via stack.server.dependencies._get_*().
     app.state.arbiter = arbiter
     app.state.supervisor = supervisor
     app.state.registry = registry
     app.state.db = db
     app.state.config = config
+
+    init_auth(config.api_keys)
+
+    # Recover any scheduled music/image generations that survived a restart.
+    await _start_scheduled_checker()
+    await _start_image_scheduled_checker()
 
     manager = ConnectionManager()
     broadcaster = StateBroadcaster(manager)

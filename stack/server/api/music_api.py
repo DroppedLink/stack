@@ -28,29 +28,18 @@ from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.models import MusicConfig, MusicGeneration, LoRAModel
 from stack.server.api.auth import require_api_key
-from stack.server.api.services import _get_service_endpoint
+from stack.server.dependencies import _get_db, get_arbiter, get_config, get_db, get_supervisor
 
 logger = logging.getLogger("stack.music_api")
 
 router = APIRouter(prefix="/api/v1/music/external", dependencies=[Depends(require_api_key)])
 
-# These are set by init_music_api
-_supervisor = None
-_db = None
-_config = None
-_arbiter = None
+def init_music_api(*args, **kwargs):  # back-compat no-op; deps come via Depends()/app.state
+    pass
 
 
-def init_music_api(supervisor, db, config=None, arbiter=None):
-    global _supervisor, _db, _config, _arbiter
-    _supervisor = supervisor
-    _db = db
-    _config = config
-    _arbiter = arbiter
-
-
-def _get_service_endpoint(service_id: str) -> str | None:
-    info = _supervisor.get_info(service_id)
+def _get_service_endpoint(supervisor, service_id: str) -> str | None:
+    info = supervisor.get_info(service_id)
     if info and info.process.returncode is None:
         return f"http://localhost:{info.port}"
     return None
@@ -81,9 +70,10 @@ async def _run_generation_external(
     acestep_base: str,
 ):
     """Run ACE-Step generation for external API."""
+    db = _get_db()
     try:
         # Update status to generating
-        await _db.update_music_generation_status(gen_id, "generating")
+        await db.update_music_generation_status(gen_id, "generating")
 
         caption = _build_acestep_caption(config)
         bpm = int(config.tempo) if config.tempo.isdigit() else 120
@@ -137,7 +127,7 @@ async def _run_generation_external(
 
             if resp.status_code != 200:
                 logger.error("ACE-Step runner returned %d for external %s: %s", resp.status_code, gen_id, resp.text[:200])
-                await _db.update_music_generation_status(gen_id, "failed")
+                await db.update_music_generation_status(gen_id, "failed")
                 return
 
             body = resp.json()
@@ -145,13 +135,13 @@ async def _run_generation_external(
 
             if not files:
                 logger.error("No files in ACE-Step response for external %s", gen_id)
-                await _db.update_music_generation_status(gen_id, "failed")
+                await db.update_music_generation_status(gen_id, "failed")
                 return
 
             src_path = Path(files[0])
             if not src_path.exists():
                 logger.error("Output file not found: %s", src_path)
-                await _db.update_music_generation_status(gen_id, "failed")
+                await db.update_music_generation_status(gen_id, "failed")
                 return
 
             output_path = gen_dir / f"{gen_id}.mp3"
@@ -179,7 +169,7 @@ async def _run_generation_external(
                     logger.warning("Fade processing failed for external %s: %s", gen_id, e)
 
             # Update DB with completed status
-            await _db.update_music_generation_status(gen_id, "completed", str(output_path))
+            await db.update_music_generation_status(gen_id, "completed", str(output_path))
             logger.info("External generation %s completed: %s", gen_id, output_path)
 
             # Cache if seeded
@@ -204,7 +194,7 @@ async def _run_generation_external(
 
     except Exception as e:
         logger.error("External generation failed for %s: %s", gen_id, e)
-        await _db.update_music_generation_status(gen_id, "failed")
+        await db.update_music_generation_status(gen_id, "failed")
 
 
 # --- Request Models ---
@@ -234,9 +224,9 @@ class ExternalBatchRequest(BaseModel):
 
 
 @router.get("/health")
-async def health_check():
+async def health_check(supervisor: Supervisor = Depends(get_supervisor)):
     """Check health of the music generation service."""
-    endpoint = _get_service_endpoint("ace-step")
+    endpoint = _get_service_endpoint(supervisor, "ace-step")
     if not endpoint:
         return {"status": "unavailable", "service": "ace-step", "message": "Service not running"}
 
@@ -292,17 +282,22 @@ async def list_loras():
 
 
 @router.post("/generate")
-async def external_generate(req: ExternalGenerateRequest):
+async def external_generate(
+    req: ExternalGenerateRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    stack_config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     """Generate music with the given configuration."""
     # Auto-start ACE-Step if needed
-    if _config and _arbiter:
-        success, _was_running, err = await ensure_service_running(
-            "ace-step", _supervisor, _db, _config, _arbiter,
-        )
-        if not success:
-            raise HTTPException(503, err)
+    success, _was_running, err = await ensure_service_running(
+        "ace-step", supervisor, db, stack_config, arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
 
-    endpoint = _get_service_endpoint("ace-step")
+    endpoint = _get_service_endpoint(supervisor, "ace-step")
     if not endpoint:
         raise HTTPException(503, "ACE-Step service is not running")
 
@@ -322,12 +317,12 @@ async def external_generate(req: ExternalGenerateRequest):
         if cached:
             cached_gen, cached_path = cached
             if Path(cached_path).exists():
-                gen = await _db.get_music_generation(cached_gen)
+                gen = await db.get_music_generation(cached_gen)
                 if gen:
                     return {"id": cached_gen, "status": "completed", "cached": True}
 
     # Create generation in database
-    generation = await _db.save_music_generation(req.config)
+    generation = await db.save_music_generation(req.config)
 
     # Start generation in background
     gen_dir = GENERATIONS_DIR
@@ -345,9 +340,9 @@ async def external_generate(req: ExternalGenerateRequest):
 
 
 @router.get("/generate/{gen_id}")
-async def get_generation(gen_id: str):
+async def get_generation(gen_id: str, db: Database = Depends(get_db)):
     """Get status of a generation."""
-    gen = await _db.get_music_generation(gen_id)
+    gen = await db.get_music_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     return gen
@@ -357,9 +352,10 @@ async def get_generation(gen_id: str):
 async def get_generation_audio(
     gen_id: str,
     output_format: str = Query(default="mp3", description="Audio format: wav, mp3, ogg, flac"),
+    db: Database = Depends(get_db),
 ):
     """Get generation audio with format conversion."""
-    gen = await _db.get_music_generation(gen_id)
+    gen = await db.get_music_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     if not gen.audio_path:
@@ -408,9 +404,9 @@ async def get_generation_audio(
 
 
 @router.get("/generate/{gen_id}/waveform")
-async def get_generation_waveform(gen_id: str):
+async def get_generation_waveform(gen_id: str, db: Database = Depends(get_db)):
     """Get waveform visualization as PNG."""
-    gen = await _db.get_music_generation(gen_id)
+    gen = await db.get_music_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     if not gen.audio_path:
@@ -449,7 +445,13 @@ async def get_generation_waveform(gen_id: str):
 
 
 @router.post("/generate/batch")
-async def external_generate_batch(req: ExternalBatchRequest):
+async def external_generate_batch(
+    req: ExternalBatchRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    stack_config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     """Generate multiple music tracks in batch."""
     if not req.generations:
         raise HTTPException(400, "Empty batch request")
@@ -458,14 +460,13 @@ async def external_generate_batch(req: ExternalBatchRequest):
         raise HTTPException(400, "Maximum batch size is 10")
 
     # Auto-start ACE-Step if needed
-    if _config and _arbiter:
-        success, _was_running, err = await ensure_service_running(
-            "ace-step", _supervisor, _db, _config, _arbiter,
-        )
-        if not success:
-            raise HTTPException(503, err)
+    success, _was_running, err = await ensure_service_running(
+        "ace-step", supervisor, db, stack_config, arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
 
-    endpoint = _get_service_endpoint("ace-step")
+    endpoint = _get_service_endpoint(supervisor, "ace-step")
     if not endpoint:
         raise HTTPException(503, "ACE-Step service is not running")
 
@@ -474,7 +475,7 @@ async def external_generate_batch(req: ExternalBatchRequest):
     gen_dir.mkdir(exist_ok=True)
 
     for config in req.generations:
-        generation = await _db.save_music_generation(config)
+        generation = await db.save_music_generation(config)
         results.append({"id": generation.id, "status": "started"})
 
         task = asyncio.create_task(
@@ -497,10 +498,11 @@ async def list_history(
     date_to: str | None = Query(None, description="ISO date end (YYYY-MM-DD)"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    db: Database = Depends(get_db),
 ):
     """List music generations with SQL-level search and filter support."""
     tag_list = [t.strip() for t in tags.split(",")] if tags else None
-    return await _db.list_music_generations(
+    return await db.list_music_generations(
         starred_only=bool(starred),
         limit=limit,
         offset=offset,

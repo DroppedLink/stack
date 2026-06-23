@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import Response
 
 from stack.config import StackConfig
@@ -20,13 +20,19 @@ from stack.database import Database
 from stack.server.api.services import _get_service_endpoint
 from stack.server.api.voice_presets import _voices_dir, _load_preset_audio
 from stack.core.tts_cache import tts_cache
+from stack.server.dependencies import (
+    _get_config,
+    _get_db,
+    get_arbiter,
+    get_config,
+    get_db,
+    get_supervisor,
+)
 
 # Re-export for backward compatibility (voice_api.py imports these)
 from stack.server.api.voice_batch import MAX_TEXT_SIZE  # noqa: F401
 
 MAX_AUDIO_SIZE = 50 * 1024 * 1024
-# Re-export MAX_TEXT_SIZE from voice_batch for backward compat
-# (voice_api.py imports it from here)
 
 # Re-export normalize_tts_text so voice_api.py can import it without circular deps
 from stack.server.api.voice_batch import normalize_tts_text  # noqa: F401, E402
@@ -34,26 +40,11 @@ from stack.server.api.voice_batch import normalize_tts_text  # noqa: F401, E402
 
 router = APIRouter()
 
-_supervisor: Supervisor | None = None
-_config: StackConfig | None = None
-_db: Database | None = None
-_arbiter: Arbiter | None = None
-_background_tasks: set[asyncio.Task] = set()
 _logger = logging.getLogger("stack.voice")
 
 
-def init_voice(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):
-    global _supervisor, _config, _db, _arbiter
-    _supervisor = supervisor
-    _config = config
-    _db = db
-    _arbiter = arbiter
-
-    # Initialise sub-module routers with the same dependencies
-    from stack.server.api.voice_history import init_voice_history
-    from stack.server.api.voice_batch import init_voice_batch
-    init_voice_history(supervisor, config, db, arbiter)
-    init_voice_batch(supervisor, config, db, arbiter)
+def init_voice(*args, **kwargs):  # back-compat no-op; deps come via Depends()
+    pass
 
 
 # --- STT ---
@@ -63,6 +54,10 @@ def init_voice(supervisor: Supervisor, config: StackConfig, db: Database, arbite
 async def transcribe_audio(
     file: UploadFile = File(...),
     language: str | None = Form(default=None),
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
 ):
     audio_bytes = await file.read()
     if len(audio_bytes) > MAX_AUDIO_SIZE:
@@ -70,7 +65,7 @@ async def transcribe_audio(
 
     # Auto-start Whisper STT if needed
     success, was_running, err = await ensure_service_running(
-        "whisper-stt", _supervisor, _db, _config, _arbiter,
+        "whisper-stt", supervisor, db, config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -86,7 +81,7 @@ async def transcribe_audio(
             data={"language": language} if language else {},
         )
         result = resp.json()
-        await _db.log_activity(
+        await db.log_activity(
             "voice",
             "Speech transcription completed",
             description=f"Transcribed: {str(result.get('text', ''))[:80]}",
@@ -114,7 +109,8 @@ def _get_llm_endpoint() -> tuple[str, str]:
     and forwards to vLLM on port 8888. The proxy is started automatically
     by the vLLM runner for the qwen-122b service.
     """
-    svc = next((s for s in _config.builtin_services if s.id == "qwen-122b"), None)
+    config = _get_config()
+    svc = next((s for s in config.builtin_services if s.id == "qwen-122b"), None) if config else None
     model_name = svc.model_name if svc else "default"
     return "http://127.0.0.1:8000", model_name
 
@@ -126,6 +122,10 @@ async def voice_conversation(
     system_prompt: str = Form(default=_DEFAULT_SYSTEM_PROMPT),
     history: str = Form(default=""),
     language: str = Form(default="en"),
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
 ):
     """Voice-to-voice pipeline: audio in -> STT -> LLM -> TTS -> audio out.
 
@@ -139,7 +139,7 @@ async def voice_conversation(
 
     # ── Step 1: STT ───────────────────────────────────────────────
     stt_ok, _, stt_err = await ensure_service_running(
-        "whisper-stt", _supervisor, _db, _config, _arbiter,
+        "whisper-stt", supervisor, db, config, arbiter,
     )
     if not stt_ok:
         raise HTTPException(503, f"STT service unavailable: {stt_err}")
@@ -250,7 +250,7 @@ async def voice_conversation(
 
     # ── Step 3: TTS ───────────────────────────────────────────────
     tts_ok, _, tts_err = await ensure_service_running(
-        "f5-tts", _supervisor, _db, _config, _arbiter,
+        "f5-tts", supervisor, db, config, arbiter,
     )
     if not tts_ok:
         await _log_conversation(conversation_id, "tts_unavailable", start_time, transcription=transcription, llm_text=llm_text)
@@ -261,7 +261,7 @@ async def voice_conversation(
         await _log_conversation(conversation_id, "tts_failed_start", start_time, transcription=transcription, llm_text=llm_text)
         raise HTTPException(503, "F5-TTS service failed to start")
 
-    tts_text = normalize_tts_text(await _db.apply_pronunciations(llm_text))
+    tts_text = normalize_tts_text(await db.apply_pronunciations(llm_text))
 
     voice_bytes = None
     voice_filename = "ref.wav"
@@ -344,6 +344,9 @@ async def _log_conversation(
     error: str = "",
 ):
     """Log a voice conversation attempt to the activity feed."""
+    db = _get_db()
+    if db is None:
+        return
     try:
         elapsed = round((asyncio.get_running_loop().time() - start_time) * 1000, 1) if total_ms == 0.0 else total_ms
         description = f"[{conv_id}] "
@@ -354,7 +357,7 @@ async def _log_conversation(
         else:
             description += f"failed at {status} ({elapsed}ms)"
 
-        await _db.log_activity(
+        await db.log_activity(
             "voice",
             "Voice conversation",
             description=description,
@@ -387,6 +390,10 @@ async def synthesize_speech(
     ref_audio: UploadFile | None = File(default=None),
     preset_id: str = Form(default=""),
     output_format: str = Form(default="wav"),
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
 ):
     # Check cache first
     cached = tts_cache.get(text, ref_text, speed, cfg_strength, nfe_step, preset_id, output_format)
@@ -396,7 +403,7 @@ async def synthesize_speech(
 
     # Auto-start F5-TTS if needed
     success, _was_running, err = await ensure_service_running(
-        "f5-tts", _supervisor, _db, _config, _arbiter,
+        "f5-tts", supervisor, db, config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -408,7 +415,7 @@ async def synthesize_speech(
     if len(text) > MAX_TEXT_SIZE:
         raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
 
-    text = normalize_tts_text(await _db.apply_pronunciations(text))
+    text = normalize_tts_text(await db.apply_pronunciations(text))
 
     t0 = time.monotonic()
 
@@ -468,7 +475,7 @@ async def synthesize_speech(
         if sample_rate and channels and bits:
             duration = data_size / (sample_rate * channels * (bits // 8))
 
-    await _db.save_generation(
+    await db.save_generation(
         text=text,
         audio_path=str(gens_dir / audio_filename),
         duration_seconds=round(duration, 2),
@@ -481,7 +488,7 @@ async def synthesize_speech(
         },
     )
 
-    await _db.log_activity(
+    await db.log_activity(
         "voice",
         "Voice synthesis completed",
         description=f"Text: {text[:80]}{'...' if len(text) > 80 else ''} ({round(duration, 1)}s)",

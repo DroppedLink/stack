@@ -14,7 +14,11 @@ from stack.server.api.voice import MAX_AUDIO_SIZE, MAX_TEXT_SIZE, normalize_tts_
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
 from stack.core.paths import safe_join
+from stack.core.supervisor import Supervisor
+from stack.database import Database
 from stack.server.api.auth import require_api_key
+from stack.server.api.voice_presets import _voices_dir as _voices_dir_fn
+from stack.server.dependencies import get_arbiter, get_config, get_db, get_supervisor
 
 router = APIRouter(prefix="/api/v1/voice/external", dependencies=[Depends(require_api_key)])
 
@@ -31,34 +35,21 @@ class SynthesizeRequest(BaseModel):
     output_format: str = "wav"
 
 
-# These are set by init_voice_api
-_supervisor = None
-_db = None
-_voices_dir = None
-_config = None
-_arbiter = None
+def init_voice_api(*args, **kwargs):  # back-compat no-op; deps come via Depends()
+    pass
 
 
-def init_voice_api(supervisor, db, voices_dir, config=None, arbiter=None):
-    global _supervisor, _db, _voices_dir, _config, _arbiter
-    _supervisor = supervisor
-    _db = db
-    _voices_dir = voices_dir
-    _config = config
-    _arbiter = arbiter
-
-
-def _get_service_endpoint(service_id: str) -> str | None:
-    info = _supervisor.get_info(service_id)
+def _get_service_endpoint(supervisor: Supervisor, service_id: str) -> str | None:
+    info = supervisor.get_info(service_id)
     if info and info.process.returncode is None:
         return f"http://localhost:{info.port}"
     return None
 
 
 @router.get("/health")
-async def health_check():
-    stt_endpoint = _get_service_endpoint("whisper-stt")
-    tts_endpoint = _get_service_endpoint("f5-tts")
+async def health_check(supervisor: Supervisor = Depends(get_supervisor)):
+    stt_endpoint = _get_service_endpoint(supervisor, "whisper-stt")
+    tts_endpoint = _get_service_endpoint(supervisor, "f5-tts")
     result = {
         "stt": "running" if stt_endpoint else "down",
         "tts": "running" if tts_endpoint else "down",
@@ -77,7 +68,7 @@ async def health_check():
 
 @router.get("/presets")
 async def list_presets():
-    manifest_path = _voices_dir / "manifest.json"
+    manifest_path = _voices_dir_fn() / "manifest.json"
     if not manifest_path.exists():
         return []
     manifest = json.loads(manifest_path.read_text())
@@ -88,16 +79,21 @@ async def list_presets():
 
 
 @router.post("/synthesize")
-async def external_synthesize(req: SynthesizeRequest):
+async def external_synthesize(
+    req: SynthesizeRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     # Auto-start F5-TTS if needed
-    if _config and _arbiter:
-        success, _was_running, err = await ensure_service_running(
-            "f5-tts", _supervisor, _db, _config, _arbiter,
-        )
-        if not success:
-            raise HTTPException(503, err)
+    success, _was_running, err = await ensure_service_running(
+        "f5-tts", supervisor, db, config, arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
 
-    endpoint = _get_service_endpoint("f5-tts")
+    endpoint = _get_service_endpoint(supervisor, "f5-tts")
     if not endpoint:
         raise HTTPException(409, "F5-TTS service is not running")
 
@@ -105,7 +101,7 @@ async def external_synthesize(req: SynthesizeRequest):
         raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
 
     # Apply pronunciation dictionary and text normalization
-    text = normalize_tts_text(await _db.apply_pronunciations(req.text))
+    text = normalize_tts_text(await db.apply_pronunciations(req.text))
 
     # Resolve preset if specified
     ref_text = ""
@@ -113,7 +109,8 @@ async def external_synthesize(req: SynthesizeRequest):
     ref_audio_filename = "ref.wav"
 
     if req.preset_id:
-        manifest_path = _voices_dir / "manifest.json"
+        voices_dir = _voices_dir_fn()
+        manifest_path = voices_dir / "manifest.json"
         if manifest_path.exists():
             manifest = json.loads(manifest_path.read_text())
             preset = next((p for p in manifest.get("presets", []) if p["id"] == req.preset_id), None)
@@ -121,7 +118,7 @@ async def external_synthesize(req: SynthesizeRequest):
                 raise HTTPException(404, f"Preset '{req.preset_id}' not found")
             ref_text = preset.get("ref_text", "")
             try:
-                audio_path = safe_join(_voices_dir, preset["file"])
+                audio_path = safe_join(voices_dir, preset["file"])
             except ValueError:
                 raise HTTPException(400, "Invalid preset audio path")
             if audio_path.exists():
@@ -186,24 +183,29 @@ async def external_synthesize(req: SynthesizeRequest):
 
 
 @router.post("/synthesize/stream")
-async def external_synthesize_stream(req: SynthesizeRequest):
+async def external_synthesize_stream(
+    req: SynthesizeRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     """Streaming TTS synthesis — returns chunked WAV for real-time playback."""
     # Auto-start F5-TTS if needed
-    if _config and _arbiter:
-        success, _was_running, err = await ensure_service_running(
-            "f5-tts", _supervisor, _db, _config, _arbiter,
-        )
-        if not success:
-            raise HTTPException(503, err)
+    success, _was_running, err = await ensure_service_running(
+        "f5-tts", supervisor, db, config, arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
 
-    endpoint = _get_service_endpoint("f5-tts")
+    endpoint = _get_service_endpoint(supervisor, "f5-tts")
     if not endpoint:
         raise HTTPException(409, "F5-TTS service is not running")
 
     if len(req.text) > MAX_TEXT_SIZE:
         raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
 
-    text = normalize_tts_text(await _db.apply_pronunciations(req.text))
+    text = normalize_tts_text(await db.apply_pronunciations(req.text))
 
     # Resolve preset if specified
     ref_text = ""
@@ -211,7 +213,8 @@ async def external_synthesize_stream(req: SynthesizeRequest):
     ref_audio_filename = "ref.wav"
 
     if req.preset_id:
-        manifest_path = _voices_dir / "manifest.json"
+        voices_dir = _voices_dir_fn()
+        manifest_path = voices_dir / "manifest.json"
         if manifest_path.exists():
             manifest = json.loads(manifest_path.read_text())
             preset = next((p for p in manifest.get("presets", []) if p["id"] == req.preset_id), None)
@@ -219,7 +222,7 @@ async def external_synthesize_stream(req: SynthesizeRequest):
                 raise HTTPException(404, f"Preset '{req.preset_id}' not found")
             ref_text = preset.get("ref_text", "")
             try:
-                audio_path = safe_join(_voices_dir, preset["file"])
+                audio_path = safe_join(voices_dir, preset["file"])
             except ValueError:
                 raise HTTPException(400, "Invalid preset audio path")
             if audio_path.exists():
@@ -265,6 +268,10 @@ async def external_synthesize_stream(req: SynthesizeRequest):
 async def external_transcribe(
     audio: UploadFile = File(...),
     language: str | None = Form(default=None),
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
 ):
     # Check size from Content-Length header before reading body
     if audio.size is not None and audio.size > MAX_AUDIO_SIZE:
@@ -276,14 +283,13 @@ async def external_transcribe(
         raise HTTPException(413, f"Audio exceeds {MAX_AUDIO_SIZE // (1024 * 1024)}MB limit")
 
     # Auto-start Whisper STT if needed
-    if _config and _arbiter:
-        success, _was_running, err = await ensure_service_running(
-            "whisper-stt", _supervisor, _db, _config, _arbiter,
-        )
-        if not success:
-            raise HTTPException(503, err)
+    success, _was_running, err = await ensure_service_running(
+        "whisper-stt", supervisor, db, config, arbiter,
+    )
+    if not success:
+        raise HTTPException(503, err)
 
-    endpoint = _get_service_endpoint("whisper-stt")
+    endpoint = _get_service_endpoint(supervisor, "whisper-stt")
     if not endpoint:
         raise HTTPException(409, "Whisper STT service is not running")
 

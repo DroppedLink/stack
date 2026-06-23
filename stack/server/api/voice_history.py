@@ -4,7 +4,7 @@ import uuid
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 
 from stack.config import StackConfig
@@ -13,35 +13,31 @@ from stack.core.autostart import ensure_service_running
 from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.server.api.services import _get_service_endpoint
+from stack.server.dependencies import get_arbiter, get_config, get_db, get_supervisor
 
 router = APIRouter()
 
-_supervisor: Supervisor | None = None
-_config: StackConfig | None = None
-_db: Database | None = None
-_arbiter: Arbiter | None = None
 _logger = logging.getLogger("stack.voice")
 
 
-def init_voice_history(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):
-    global _supervisor, _config, _db, _arbiter
-    _supervisor = supervisor
-    _config = config
-    _db = db
-    _arbiter = arbiter
+def init_voice_history(*args, **kwargs):  # back-compat no-op; deps come via Depends()
+    pass
 
 
 # --- Generation History ---
 
 
 @router.get("/voice/history")
-async def list_history(starred: bool = False, limit: int = 50, offset: int = 0):
-    return await _db.list_generations(starred_only=starred, limit=limit, offset=offset)
+async def list_history(
+    starred: bool = False, limit: int = 50, offset: int = 0,
+    db: Database = Depends(get_db),
+):
+    return await db.list_generations(starred_only=starred, limit=limit, offset=offset)
 
 
 @router.get("/voice/history/{gen_id}/audio")
-async def get_history_audio(gen_id: str):
-    record = await _db.get_generation(gen_id)
+async def get_history_audio(gen_id: str, db: Database = Depends(get_db)):
+    record = await db.get_generation(gen_id)
     if not record:
         raise HTTPException(404, f"Generation '{gen_id}' not found")
     if not record.audio_path or not Path(record.audio_path).exists():
@@ -50,11 +46,14 @@ async def get_history_audio(gen_id: str):
 
 
 @router.patch("/voice/history/{gen_id}")
-async def update_history(gen_id: str, starred: bool | None = None, tags: str | None = None):
-    record = await _db.get_generation(gen_id)
+async def update_history(
+    gen_id: str, starred: bool | None = None, tags: str | None = None,
+    db: Database = Depends(get_db),
+):
+    record = await db.get_generation(gen_id)
     if not record:
         raise HTTPException(404, f"Generation '{gen_id}' not found")
-    await _db.update_generation(
+    await db.update_generation(
         gen_id,
         starred=starred,
         tags=json.loads(tags) if tags else None,
@@ -63,19 +62,25 @@ async def update_history(gen_id: str, starred: bool | None = None, tags: str | N
 
 
 @router.delete("/voice/history/{gen_id}")
-async def delete_history(gen_id: str):
-    record = await _db.get_generation(gen_id)
+async def delete_history(gen_id: str, db: Database = Depends(get_db)):
+    record = await db.get_generation(gen_id)
     if not record:
         raise HTTPException(404, f"Generation '{gen_id}' not found")
     if record.audio_path and Path(record.audio_path).exists():
         Path(record.audio_path).unlink()
-    await _db.delete_generation(gen_id)
+    await db.delete_generation(gen_id)
     return {"status": "deleted", "gen_id": gen_id}
 
 
 @router.post("/voice/history/{gen_id}/regenerate")
-async def regenerate_from_history(gen_id: str):
-    record = await _db.get_generation(gen_id)
+async def regenerate_from_history(
+    gen_id: str,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
+    record = await db.get_generation(gen_id)
     if not record:
         raise HTTPException(404, f"Generation '{gen_id}' not found")
 
@@ -83,7 +88,7 @@ async def regenerate_from_history(gen_id: str):
     if not endpoint:
         # Auto-start F5-TTS if needed
         success, _was_running, err = await ensure_service_running(
-            "f5-tts", _supervisor, _db, _config, _arbiter,
+            "f5-tts", supervisor, db, config, arbiter,
         )
         if not success:
             raise HTTPException(503, err)
@@ -91,7 +96,7 @@ async def regenerate_from_history(gen_id: str):
         if not endpoint:
             raise HTTPException(503, "F5-TTS service failed to start")
 
-    text = await _db.apply_pronunciations(record.text)
+    text = await db.apply_pronunciations(record.text)
     params = record.params
 
     async with httpx.AsyncClient(timeout=120) as client:
@@ -116,7 +121,7 @@ async def regenerate_from_history(gen_id: str):
     gens_dir.mkdir(exist_ok=True)
     (gens_dir / f"{new_id}.wav").write_bytes(audio_bytes)
 
-    new_record = await _db.save_generation(
+    new_record = await db.save_generation(
         text=text,
         audio_path=str(gens_dir / f"{new_id}.wav"),
         preset_id=record.preset_id,

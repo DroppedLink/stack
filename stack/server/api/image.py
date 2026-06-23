@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import FileResponse
 from PIL import Image
 
@@ -38,15 +38,20 @@ from stack.models import (
     LoRAModel,
 )
 from stack.server.api.services import _get_service_endpoint
+from stack.server.dependencies import (
+    _get_arbiter,
+    _get_config,
+    _get_db,
+    _get_supervisor,
+    get_arbiter,
+    get_config,
+    get_db,
+    get_supervisor,
+)
 
 logger = logging.getLogger("stack.image")
 
 router = APIRouter()
-
-_supervisor: Supervisor | None = None
-_config: StackConfig | None = None
-_db: Database | None = None
-_arbiter: Arbiter | None = None
 
 _running_generations: set[asyncio.Task] = set()
 _MAX_CONCURRENT_GENERATIONS = 2
@@ -59,36 +64,35 @@ _THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
 _SERVICE_ID = "ernie-image"
 
 
-def init_image(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):
-    global _supervisor, _config, _db, _arbiter
-    _supervisor = supervisor
-    _config = config
-    _db = db
-    _arbiter = arbiter
+def init_image(*args, **kwargs):  # back-compat no-op; deps come via Depends()/app.state
+    pass
 
 
 def _schedule_generation_task(gen_id: str, config: ImageConfig, delay: float):
     """Create a background task that waits `delay` seconds then runs a generation."""
 
     async def _run_scheduled():
+        db = _get_db()
+        if db is None:
+            return
         try:
             await asyncio.sleep(delay)
             # Check if still scheduled (not cancelled)
-            gen = await _db.get_image_generation(gen_id)
+            gen = await db.get_image_generation(gen_id)
             if gen and gen.status == "scheduled":
-                # Auto-start flux-klein if needed
+                # Auto-start the image service if needed
                 success, _, err = await ensure_service_running(
-                    _SERVICE_ID, _supervisor, _db, _config, _arbiter,
+                    _SERVICE_ID, _get_supervisor(), db, _get_config(), _get_arbiter(),
                 )
                 if not success:
                     logger.error("Failed to start %s for scheduled generation: %s", _SERVICE_ID, err)
-                    await _db.update_image_generation_status(gen_id, "failed", scheduled_for=None)
+                    await db.update_image_generation_status(gen_id, "failed", scheduled_for=None)
                     return
 
                 endpoint = _get_service_endpoint(_SERVICE_ID)
                 if not endpoint:
                     logger.error("%s service not available for scheduled generation", _SERVICE_ID)
-                    await _db.update_image_generation_status(gen_id, "failed", scheduled_for=None)
+                    await db.update_image_generation_status(gen_id, "failed", scheduled_for=None)
                     return
 
                 gen_dir = GENERATIONS_DIR
@@ -96,7 +100,7 @@ def _schedule_generation_task(gen_id: str, config: ImageConfig, delay: float):
                 await _run_generation(gen_id, config, gen_dir, endpoint, req_id)
         except Exception as e:
             logger.error("Scheduled generation failed for %s: %s", gen_id, e)
-            await _db.update_image_generation_status(gen_id, "failed", scheduled_for=None)
+            await db.update_image_generation_status(gen_id, "failed", scheduled_for=None)
 
     task = asyncio.create_task(_run_scheduled())
 
@@ -116,8 +120,11 @@ async def _start_scheduled_checker():
     - If scheduled_for is in the past, execute immediately.
     - If in the future, re-schedule with asyncio.sleep.
     """
+    db = _get_db()
+    if db is None:
+        return
     try:
-        scheduled = await _db.get_scheduled_image_generations()
+        scheduled = await db.get_scheduled_image_generations()
         if not scheduled:
             return
 
@@ -169,12 +176,13 @@ def _find_lora_dir() -> Path | None:
     Looks up the flux-klein service config to find the model path,
     then checks for a loras/ subdirectory.
     """
-    if _config is None:
+    config = _get_config()
+    if config is None:
         return None
 
-    # Find the service config for flux-klein
+    # Find the service config for the image model
     svc = None
-    for s in _config.builtin_services:
+    for s in config.builtin_services:
         if s.id == _SERVICE_ID:
             svc = s
             break
@@ -184,7 +192,7 @@ def _find_lora_dir() -> Path | None:
 
     # Look for model path in registry watched paths
     model_name = svc.model_name
-    for watched_path in _config.registry.watched_paths:
+    for watched_path in config.registry.watched_paths:
         candidate = Path(watched_path) / model_name / "loras"
         if candidate.is_dir():
             return candidate
@@ -238,28 +246,28 @@ async def list_loras(limit: int = 50, offset: int = 0):
 
 
 @router.get("/image/presets")
-async def list_presets(limit: int = 50, offset: int = 0):
-    return await _db.list_image_presets(limit=limit, offset=offset)
+async def list_presets(limit: int = 50, offset: int = 0, db: Database = Depends(get_db)):
+    return await db.list_image_presets(limit=limit, offset=offset)
 
 
 @router.post("/image/presets")
-async def create_preset(data: ImagePresetCreateRequest):
-    preset = await _db.save_image_preset(data.name, data.config)
+async def create_preset(data: ImagePresetCreateRequest, db: Database = Depends(get_db)):
+    preset = await db.save_image_preset(data.name, data.config)
     return {"status": "ok", "preset": preset}
 
 
 @router.patch("/image/presets/{preset_id}")
-async def update_preset(preset_id: str, data: ImagePresetUpdateRequest):
-    preset = await _db.get_image_preset(preset_id)
+async def update_preset(preset_id: str, data: ImagePresetUpdateRequest, db: Database = Depends(get_db)):
+    preset = await db.get_image_preset(preset_id)
     if not preset:
         raise HTTPException(404, "Preset not found")
-    updated = await _db.update_image_preset(preset_id, name=data.name, config=data.config)
+    updated = await db.update_image_preset(preset_id, name=data.name, config=data.config)
     return {"status": "ok", "preset": updated}
 
 
 @router.delete("/image/presets/{preset_id}")
-async def delete_preset(preset_id: str):
-    await _db.delete_image_preset(preset_id)
+async def delete_preset(preset_id: str, db: Database = Depends(get_db)):
+    await db.delete_image_preset(preset_id)
     return {"status": "ok"}
 
 
@@ -267,7 +275,13 @@ async def delete_preset(preset_id: str):
 
 
 @router.post("/image/generate")
-async def generate_image(data: ImageGenerateRequest):
+async def generate_image(
+    data: ImageGenerateRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    stack_config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     config = data.config
 
     # Check cache for deterministic generations (with seed)
@@ -288,13 +302,13 @@ async def generate_image(data: ImageGenerateRequest):
             logger.info("Image cache hit for config with seed=%s", config.seed)
             # Verify the cached file still exists
             if Path(cached_path).exists():
-                gen = await _db.get_image_generation(cached_gen)
+                gen = await db.get_image_generation(cached_gen)
                 if gen:
                     return {"status": "completed", "id": cached_gen, "cached": True, "generation": gen}
 
-    # Auto-start flux-klein if needed
+    # Auto-start the image service if needed
     success, was_running, err = await ensure_service_running(
-        _SERVICE_ID, _supervisor, _db, _config, _arbiter,
+        _SERVICE_ID, supervisor, db, stack_config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -303,9 +317,9 @@ async def generate_image(data: ImageGenerateRequest):
     if not endpoint:
         raise HTTPException(503, f"{_SERVICE_ID} service failed to start")
 
-    generation = await _db.save_image_generation(config)
+    generation = await db.save_image_generation(config)
 
-    await _db.log_activity(
+    await db.log_activity(
         "generation",
         f"Image generation started: {config.prompt[:50]}...",
         description=f"Size: {config.width}x{config.height}, Steps: {config.num_inference_steps}",
@@ -347,8 +361,8 @@ async def generate_image(data: ImageGenerateRequest):
 
 
 @router.get("/image/generate/{gen_id}")
-async def get_generation_status(gen_id: str):
-    gen = await _db.get_image_generation(gen_id)
+async def get_generation_status(gen_id: str, db: Database = Depends(get_db)):
+    gen = await db.get_image_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     return gen
@@ -359,9 +373,10 @@ async def get_generation_image(
     gen_id: str,
     index: int,
     format: str = Query(default="", description="Output format: png, jpeg, webp"),
+    db: Database = Depends(get_db),
 ):
     """Get an image file from a generation with optional format conversion."""
-    gen = await _db.get_image_generation(gen_id)
+    gen = await db.get_image_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     if not gen.image_paths or index < 0 or index >= len(gen.image_paths):
@@ -436,9 +451,9 @@ async def get_generation_image(
 
 
 @router.get("/image/generate/{gen_id}/thumbnail/{index}")
-async def get_generation_thumbnail(gen_id: str, index: int):
+async def get_generation_thumbnail(gen_id: str, index: int, db: Database = Depends(get_db)):
     """Get a thumbnail for an image in a generation."""
-    gen = await _db.get_image_generation(gen_id)
+    gen = await db.get_image_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     if not gen.image_paths or index < 0 or index >= len(gen.image_paths):
@@ -479,7 +494,13 @@ async def get_generation_thumbnail(gen_id: str, index: int):
 
 
 @router.post("/image/generate/batch")
-async def generate_image_batch(data: list[ImageGenerateRequest]):
+async def generate_image_batch(
+    data: list[ImageGenerateRequest],
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    stack_config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     """Generate multiple images in batch."""
     if not data:
         raise HTTPException(400, "Empty batch request")
@@ -487,9 +508,9 @@ async def generate_image_batch(data: list[ImageGenerateRequest]):
     if len(data) > 10:
         raise HTTPException(400, "Maximum batch size is 10")
 
-    # Auto-start flux-klein if needed
+    # Auto-start the image service if needed
     success, was_running, err = await ensure_service_running(
-        _SERVICE_ID, _supervisor, _db, _config, _arbiter,
+        _SERVICE_ID, supervisor, db, stack_config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -504,7 +525,7 @@ async def generate_image_batch(data: list[ImageGenerateRequest]):
 
     for req in data:
         config = req.config
-        generation = await _db.save_image_generation(config)
+        generation = await db.save_image_generation(config)
         results.append({"id": generation.id, "status": "started"})
 
         # Capture request ID for propagation
@@ -522,7 +543,7 @@ async def generate_image_batch(data: list[ImageGenerateRequest]):
 
         task.add_done_callback(_on_task_done)
 
-    await _db.log_activity(
+    await db.log_activity(
         "generation",
         f"Batch image generation started: {len(data)} images",
         description=f"Batch of {len(data)} generations",
@@ -538,6 +559,7 @@ async def generate_image_batch(data: list[ImageGenerateRequest]):
 async def schedule_image_generation(
     data: ImageGenerateRequest,
     scheduled_for: str = Query(..., description="ISO 8601 timestamp for scheduled generation"),
+    db: Database = Depends(get_db),
 ):
     """Schedule an image generation for a future time."""
     try:
@@ -553,7 +575,7 @@ async def schedule_image_generation(
 
     # Create a generation record with status "scheduled" and persist the scheduled_for time
     scheduled_for_iso = scheduled_time.isoformat()
-    generation = await _db.save_image_generation(config, scheduled_for=scheduled_for_iso)
+    generation = await db.save_image_generation(config, scheduled_for=scheduled_for_iso)
 
     # Calculate delay in seconds
     delay = (scheduled_time - now).total_seconds()
@@ -561,7 +583,7 @@ async def schedule_image_generation(
     # Schedule the task
     _schedule_generation_task(generation.id, config, delay)
 
-    await _db.log_activity(
+    await db.log_activity(
         "generation",
         f"Image generation scheduled: {config.prompt[:50]}...",
         description=f"Scheduled for {scheduled_for}",
@@ -609,6 +631,7 @@ async def _run_generation(
     # Track latency
     generation_start = time.monotonic()
     queue_latency = (generation_start - queued_at) if queued_at else 0
+    db = _get_db()
 
     try:
         await asyncio.wait_for(
@@ -617,8 +640,8 @@ async def _run_generation(
         )
     except asyncio.TimeoutError:
         logger.error("Image generation timed out for %s", gen_id)
-        await _db.update_image_generation_status(gen_id, "failed")
-        await _db.log_activity(
+        await db.update_image_generation_status(gen_id, "failed")
+        await db.log_activity(
             "generation",
             "Image generation timed out",
             description=f"Generation {gen_id} exceeded 600s timeout",
@@ -632,8 +655,8 @@ async def _run_generation(
         )
     except Exception as e:
         logger.error("Image generation failed for %s: %s", gen_id, e)
-        await _db.update_image_generation_status(gen_id, "failed")
-        await _db.log_activity(
+        await db.update_image_generation_status(gen_id, "failed")
+        await db.log_activity(
             "generation",
             "Image generation failed",
             description=str(e)[:200],
@@ -660,8 +683,9 @@ async def _run_generation_inner(
         queue_latency: Time spent in queue (seconds)
     """
     generation_start = time.monotonic()
+    db = _get_db()
     try:
-        await _db.update_image_generation_status(gen_id, "generating")
+        await db.update_image_generation_status(gen_id, "generating")
 
         # Expand the prompt with the in-cluster LLM (replaces ERNIE's bundled PE).
         # The stored config.prompt stays the user's original; only the render uses
@@ -706,7 +730,7 @@ async def _run_generation_inner(
                     "Diffusers runner returned %d for %s: %s",
                     resp.status_code, gen_id, resp.text[:200],
                 )
-                await _db.update_image_generation_status(gen_id, "failed")
+                await db.update_image_generation_status(gen_id, "failed")
                 return
 
             body = resp.json()
@@ -714,7 +738,7 @@ async def _run_generation_inner(
 
             if not files:
                 logger.error("No files in Diffusers response for %s", gen_id)
-                await _db.update_image_generation_status(gen_id, "failed")
+                await db.update_image_generation_status(gen_id, "failed")
                 return
 
             # Copy output images to generations directory
@@ -733,7 +757,7 @@ async def _run_generation_inner(
 
             if not image_paths:
                 logger.error("No valid output files for %s", gen_id)
-                await _db.update_image_generation_status(gen_id, "failed")
+                await db.update_image_generation_status(gen_id, "failed")
                 return
 
             generation_complete = time.monotonic()
@@ -750,10 +774,10 @@ async def _run_generation_inner(
                 "total_latency_seconds": round(total_latency, 2),
             }
 
-            await _db.update_image_generation_status(
+            await db.update_image_generation_status(
                 gen_id, "completed", image_paths=image_paths,
             )
-            await _db.log_activity(
+            await db.log_activity(
                 "generation",
                 f"Image generation completed: {config.prompt[:50]}...",
                 description=f"Size: {config.width}x{config.height}, Time: {total_latency:.1f}s",
@@ -789,7 +813,7 @@ async def _run_generation_inner(
 
     except Exception as e:
         logger.error("Image generation failed for %s: %s", gen_id, e)
-        await _db.update_image_generation_status(gen_id, "failed")
+        await db.update_image_generation_status(gen_id, "failed")
 
 
 # --- History ---
@@ -806,9 +830,10 @@ async def list_history(
     status: str | None = Query(None, description="Filter by status (pending, running, completed, failed, scheduled)"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    db: Database = Depends(get_db),
 ):
     """List image generations with SQL-level search and filter support."""
-    return await _db.list_image_generations(
+    return await db.list_image_generations(
         starred_only=bool(starred),
         limit=limit,
         offset=offset,
@@ -822,11 +847,11 @@ async def list_history(
 
 
 @router.patch("/image/history/{gen_id}")
-async def update_history(gen_id: str, data: ImageHistoryUpdateRequest):
-    gen = await _db.get_image_generation(gen_id)
+async def update_history(gen_id: str, data: ImageHistoryUpdateRequest, db: Database = Depends(get_db)):
+    gen = await db.get_image_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
-    await _db.update_image_generation(
+    await db.update_image_generation(
         gen_id,
         starred=data.starred,
         tags=data.tags,
@@ -835,8 +860,8 @@ async def update_history(gen_id: str, data: ImageHistoryUpdateRequest):
 
 
 @router.delete("/image/history/{gen_id}")
-async def delete_history(gen_id: str):
-    gen = await _db.get_image_generation(gen_id)
+async def delete_history(gen_id: str, db: Database = Depends(get_db)):
+    gen = await db.get_image_generation(gen_id)
     if not gen:
         raise HTTPException(404, "Generation not found")
     # Delete all image files (only those confined to the generations dir).
@@ -851,5 +876,5 @@ async def delete_history(gen_id: str):
     thumb_pattern = f"{gen_id}_*.png"
     for thumb in _THUMBNAIL_DIR.glob(thumb_pattern):
         thumb.unlink(missing_ok=True)
-    await _db.delete_image_generation(gen_id)
+    await db.delete_image_generation(gen_id)
     return {"status": "ok"}

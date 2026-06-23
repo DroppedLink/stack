@@ -7,7 +7,7 @@ from typing import Optional
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Request
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -55,15 +55,12 @@ from stack.database import Database
 from stack.server.api.models import BatchRequest, MarkupSynthesizeRequest, DialogueRequest
 from stack.server.api.services import _get_service_endpoint
 from stack.server.api.voice_presets import _voices_dir, _load_preset_audio, _ambient_dir
+from stack.server.dependencies import get_arbiter, get_config, get_db, get_supervisor
 
 router = APIRouter()
 
 MAX_TEXT_SIZE = 100_000
 
-_supervisor: Supervisor | None = None
-_config: StackConfig | None = None
-_db: Database | None = None
-_arbiter: Arbiter | None = None
 _background_tasks: set[asyncio.Task] = set()
 _logger = logging.getLogger("stack.voice")
 
@@ -74,24 +71,20 @@ def _on_task_done(t: asyncio.Task):
         _logger.error("Background voice task failed: %s", exc)
 
 
-def init_voice_batch(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):
-    global _supervisor, _config, _db, _arbiter
-    _supervisor = supervisor
-    _config = config
-    _db = db
-    _arbiter = arbiter
+def init_voice_batch(*args, **kwargs):  # back-compat no-op; deps come via Depends()
+    pass
 
 
 # --- Pronunciation Dictionary ---
 
 
 @router.get("/voice/pronunciations")
-async def list_pronunciations(limit: int = 50, offset: int = 0):
-    return await _db.list_pronunciations(limit=limit, offset=offset)
+async def list_pronunciations(limit: int = 50, offset: int = 0, db: Database = Depends(get_db)):
+    return await db.list_pronunciations(limit=limit, offset=offset)
 
 
 @router.post("/voice/pronunciations")
-async def add_pronunciation(request: Request):
+async def add_pronunciation(request: Request, db: Database = Depends(get_db)):
     # Accept both JSON and form data
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
@@ -109,15 +102,15 @@ async def add_pronunciation(request: Request):
         raise HTTPException(422, "Fields 'word' and 'replacement' are required")
 
     try:
-        entry = await _db.add_pronunciation(word, replacement, description)
+        entry = await db.add_pronunciation(word, replacement, description)
     except Exception:
         raise HTTPException(409, f"Word '{word}' already exists in the dictionary")
     return {"status": "created", "entry": entry.model_dump()}
 
 
 @router.patch("/voice/pronunciations/{entry_id}")
-async def update_pronunciation(entry_id: str, request: Request):
-    entry = await _db.get_pronunciation(entry_id)
+async def update_pronunciation(entry_id: str, request: Request, db: Database = Depends(get_db)):
+    entry = await db.get_pronunciation(entry_id)
     if not entry:
         raise HTTPException(404, f"Entry '{entry_id}' not found")
 
@@ -134,19 +127,19 @@ async def update_pronunciation(entry_id: str, request: Request):
         description = form.get("description")
 
     try:
-        await _db.update_pronunciation(entry_id, word=word, replacement=replacement, description=description)
+        await db.update_pronunciation(entry_id, word=word, replacement=replacement, description=description)
     except Exception:
         raise HTTPException(409, f"Word '{word}' already exists in the dictionary")
-    updated = await _db.get_pronunciation(entry_id)
+    updated = await db.get_pronunciation(entry_id)
     return {"status": "updated", "entry": updated.model_dump()}
 
 
 @router.delete("/voice/pronunciations/{entry_id}")
-async def delete_pronunciation(entry_id: str):
-    entry = await _db.get_pronunciation(entry_id)
+async def delete_pronunciation(entry_id: str, db: Database = Depends(get_db)):
+    entry = await db.get_pronunciation(entry_id)
     if not entry:
         raise HTTPException(404, f"Entry '{entry_id}' not found")
-    await _db.delete_pronunciation(entry_id)
+    await db.delete_pronunciation(entry_id)
     return {"status": "deleted", "entry_id": entry_id}
 
 
@@ -154,10 +147,16 @@ async def delete_pronunciation(entry_id: str):
 
 
 @router.post("/voice/batch")
-async def start_batch(req: BatchRequest):
+async def start_batch(
+    req: BatchRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     # Auto-start F5-TTS if needed
     success, _was_running, err = await ensure_service_running(
-        "f5-tts", _supervisor, _db, _config, _arbiter,
+        "f5-tts", supervisor, db, config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -218,10 +217,16 @@ async def download_batch(job_id: str):
 
 
 @router.post("/voice/synthesize/markup")
-async def synthesize_markup(req: MarkupSynthesizeRequest):
+async def synthesize_markup(
+    req: MarkupSynthesizeRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     # Auto-start F5-TTS if needed
     success, _was_running, err = await ensure_service_running(
-        "f5-tts", _supervisor, _db, _config, _arbiter,
+        "f5-tts", supervisor, db, config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -233,7 +238,7 @@ async def synthesize_markup(req: MarkupSynthesizeRequest):
     if len(req.text) > MAX_TEXT_SIZE:
         raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
 
-    text = normalize_tts_text(await _db.apply_pronunciations(req.text))
+    text = normalize_tts_text(await db.apply_pronunciations(req.text))
     segments = parse_markup(text)
 
     ref_text = req.ref_text
@@ -310,10 +315,16 @@ async def preview_dialogue(req: DialogueRequest):
 
 
 @router.post("/voice/dialogue")
-async def synthesize_dialogue(req: DialogueRequest):
+async def synthesize_dialogue(
+    req: DialogueRequest,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     # Auto-start F5-TTS if needed
     success, _was_running, err = await ensure_service_running(
-        "f5-tts", _supervisor, _db, _config, _arbiter,
+        "f5-tts", supervisor, db, config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -339,7 +350,7 @@ async def synthesize_dialogue(req: DialogueRequest):
 
     async with httpx.AsyncClient(timeout=120) as client:
         for line in lines:
-            text = normalize_tts_text(await _db.apply_pronunciations(line.text))
+            text = normalize_tts_text(await db.apply_pronunciations(line.text))
             preset_id = req.speaker_presets.get(line.speaker, "")
             ref_text = ""
             ref_audio_bytes = None
@@ -388,10 +399,17 @@ async def synthesize_dialogue(req: DialogueRequest):
 
 
 @router.post("/voice/compare/{preset_id}")
-async def compare_generate(preset_id: str, text: str = Form(...), speed: float = Form(default=1.0), cfg_strength: float = Form(default=1.0), nfe_step: int = Form(default=32)):
+async def compare_generate(
+    preset_id: str, text: str = Form(...), speed: float = Form(default=1.0),
+    cfg_strength: float = Form(default=1.0), nfe_step: int = Form(default=32),
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     # Auto-start F5-TTS if needed
     success, _was_running, err = await ensure_service_running(
-        "f5-tts", _supervisor, _db, _config, _arbiter,
+        "f5-tts", supervisor, db, config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -419,8 +437,8 @@ async def compare_generate(preset_id: str, text: str = Form(...), speed: float =
 
 
 @router.get("/voice/ambient")
-async def list_ambient_tracks(limit: int = 50, offset: int = 0):
-    return await _db.list_ambient_tracks(limit=limit, offset=offset)
+async def list_ambient_tracks(limit: int = 50, offset: int = 0, db: Database = Depends(get_db)):
+    return await db.list_ambient_tracks(limit=limit, offset=offset)
 
 
 @router.post("/voice/ambient")
@@ -428,6 +446,7 @@ async def upload_ambient_track(
     name: str = Form(...),
     category: str = Form(default=""),
     audio: UploadFile = File(...),
+    db: Database = Depends(get_db),
 ):
     ambient_dir = _ambient_dir()
     ambient_dir.mkdir(parents=True, exist_ok=True)
@@ -444,7 +463,7 @@ async def upload_ambient_track(
     except Exception:
         pass
 
-    track = await _db.add_ambient_track(
+    track = await db.add_ambient_track(
         name=name,
         file_path=str(ambient_dir / filename),
         category=category,
@@ -454,15 +473,15 @@ async def upload_ambient_track(
 
 
 @router.delete("/voice/ambient/{track_id}")
-async def delete_ambient_track(track_id: str):
-    tracks = await _db.list_ambient_tracks()
+async def delete_ambient_track(track_id: str, db: Database = Depends(get_db)):
+    tracks = await db.list_ambient_tracks()
     track = next((t for t in tracks if t["id"] == track_id), None)
     if not track:
         raise HTTPException(404, f"Track '{track_id}' not found")
     p = Path(track["file_path"])
     if p.exists():
         p.unlink()
-    await _db.delete_ambient_track(track_id)
+    await db.delete_ambient_track(track_id)
     return {"status": "deleted", "track_id": track_id}
 
 
@@ -475,10 +494,11 @@ async def mix_voice_with_ambient(
     ambient_track_id: str = Form(...),
     bg_volume: float = Form(default=0.3),
     ducking: bool = Form(default=True),
+    db: Database = Depends(get_db),
 ):
     from stack.core.audio_utils import mix_audio as _mix
 
-    tracks = await _db.list_ambient_tracks()
+    tracks = await db.list_ambient_tracks()
     track = next((t for t in tracks if t["id"] == ambient_track_id), None)
     if not track:
         raise HTTPException(404, f"Track '{ambient_track_id}' not found")
@@ -512,10 +532,14 @@ async def synthesize_stream(
     seed: str = Form(default=""),
     cross_fade_duration: float = Form(default=0.15),
     preset_id: str = Form(default=""),
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
 ):
     # Auto-start F5-TTS if needed
     success, _was_running, err = await ensure_service_running(
-        "f5-tts", _supervisor, _db, _config, _arbiter,
+        "f5-tts", supervisor, db, config, arbiter,
     )
     if not success:
         raise HTTPException(503, err)
@@ -527,7 +551,7 @@ async def synthesize_stream(
     if len(text) > MAX_TEXT_SIZE:
         raise HTTPException(413, f"Text exceeds {MAX_TEXT_SIZE:,} character limit")
 
-    text = normalize_tts_text(await _db.apply_pronunciations(text))
+    text = normalize_tts_text(await db.apply_pronunciations(text))
 
     ref_audio_bytes = None
     ref_audio_filename = "ref.wav"
@@ -572,7 +596,13 @@ async def synthesize_stream(
 
 
 @router.websocket("/ws/tts")
-async def ws_tts_stream(ws: WebSocket):
+async def ws_tts_stream(
+    ws: WebSocket,
+    db: Database = Depends(get_db),
+    supervisor: Supervisor = Depends(get_supervisor),
+    config: StackConfig = Depends(get_config),
+    arbiter: Arbiter = Depends(get_arbiter),
+):
     await ws.accept()
     try:
         while True:
@@ -590,7 +620,7 @@ async def ws_tts_stream(ws: WebSocket):
             if not endpoint:
                 # Auto-start F5-TTS
                 success, _was_running, err = await ensure_service_running(
-                    "f5-tts", _supervisor, _db, _config, _arbiter,
+                    "f5-tts", supervisor, db, config, arbiter,
                 )
                 if not success:
                     await ws.send_json({"type": "error", "message": f"TTS service unavailable: {err}"})
@@ -600,7 +630,7 @@ async def ws_tts_stream(ws: WebSocket):
                     await ws.send_json({"type": "error", "message": "TTS service failed to start"})
                     continue
 
-            text = normalize_tts_text(await _db.apply_pronunciations(text))
+            text = normalize_tts_text(await db.apply_pronunciations(text))
             preset_id = msg.get("preset_id", "")
             ref_text = msg.get("ref_text", "")
             ref_audio_bytes = None

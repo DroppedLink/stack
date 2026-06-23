@@ -223,7 +223,7 @@ async def test_upload_sample_rejects_oversized(tmp_path, monkeypatch):
 
 # --- Endpoint-level containment wiring (music_api serves a DB-sourced path) ---
 
-async def test_music_api_audio_rejects_traversal_path(monkeypatch):
+async def test_music_api_audio_rejects_traversal_path():
     from stack.server.api import music_api
 
     class _Gen:
@@ -233,8 +233,7 @@ async def test_music_api_audio_rejects_traversal_path(monkeypatch):
         async def get_music_generation(self, gen_id):
             return _Gen()
 
-    monkeypatch.setattr(music_api, "_db", _DB())
     with pytest.raises(HTTPException) as exc:
-        await music_api.get_generation_audio("anything", output_format="mp3")
+        await music_api.get_generation_audio("anything", output_format="mp3", db=_DB())
     # assert_within rejects the out-of-tree path before any file is served.
     assert exc.value.status_code == 404
