@@ -82,7 +82,8 @@ Key files: `App.tsx` (routing), `api.ts` (REST client), `hooks.ts` (WebSocket ho
 
 ## Dependency Injection Pattern
 
-The codebase is migrating from global module-level state to FastAPI dependency injection:
+All API routers use FastAPI dependency injection (the legacy module-global +
+`init_*()` pattern has been fully removed):
 
 **Pattern:**
 ```python
@@ -98,12 +99,15 @@ async def my_endpoint(
     pass
 ```
 
-**Completed:** `system.py`, `services.py`, `conversations.py`, `templates.py`  
-**Remaining (legacy `init_*()` globals):** `voice.py`, `voice_history.py`, `voice_batch.py`, `music.py`, `image.py`, and the external `*_api.py` routers. Note `music.py`/`image.py` run background scheduler tasks that touch `_db`/`_supervisor` outside request scope — those must read singletons from `app.state` (Depends only works inside request handlers), so they're the last/trickiest to migrate.
+**Request handlers** inject `db`/`supervisor`/`config`/`arbiter` via `Depends(get_*)`.
 
-To migrate a router:
-1. Add dependency imports from `stack.server.dependencies`
-2. Update endpoint signatures to use `Depends()`
-3. Remove module-level globals (`_db`, `_supervisor`, etc.)
-4. Remove or simplify `init_*()` function
-5. Update `main.py` if needed
+**Background tasks** (the scheduled-generation checkers and `_run_generation*`
+in `music.py`/`image.py`) run outside request scope, where `Depends()` doesn't
+apply — they read the same singletons from `app.state` via
+`stack.server.dependencies._get_db()` / `_get_supervisor()` / etc. `main.py`
+publishes `app.state` before starting those schedulers. Module helpers that need
+config/db outside a request (e.g. `_find_lora_dir`, `voice._log_conversation`)
+use the same `_get_*` accessors.
+
+The singletons live on `app.state` (`db`, `supervisor`, `config`, `arbiter`,
+`registry`), set in the `main.py` lifespan.
