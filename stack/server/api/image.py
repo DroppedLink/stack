@@ -55,7 +55,7 @@ _generation_lock = asyncio.Lock()
 _THUMBNAIL_DIR = GENERATIONS_DIR / "thumbnails"
 _THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
 
-_SERVICE_ID = "flux-klein"
+_SERVICE_ID = "ernie-image"
 
 
 def init_image(supervisor: Supervisor, config: StackConfig, db: Database, arbiter: Arbiter):

@@ -46,6 +46,8 @@ _PIPELINE_DEFAULTS: dict[str, dict] = {
     "Flux2KleinPipeline": {"guidance_scale": 3.5, "steps": 8},
     "StableDiffusionXLPipeline": {"guidance_scale": 7.5, "steps": 30},
     "StableDiffusionPipeline": {"guidance_scale": 7.5, "steps": 30},
+    # ERNIE-Image-Turbo is DMD-distilled: 8 steps, no CFG (guidance 1.0).
+    "ErnieImagePipeline": {"guidance_scale": 1.0, "steps": 8},
 }
 _GENERIC_DEFAULTS = {"guidance_scale": 7.5, "steps": 28}
 
@@ -129,6 +131,11 @@ def _generate_sync(
     if negative_prompt and _pipeline_type not in ("FluxPipeline",):
         kwargs["negative_prompt"] = negative_prompt
 
+    # ERNIE is loaded without its prompt-enhancer (to save ~7GB), so the
+    # per-call PE pass must be disabled.
+    if _pipeline_type == "ErnieImagePipeline":
+        kwargs["use_pe"] = False
+
     result = _pipeline(**kwargs)
 
     # Save images
@@ -188,10 +195,17 @@ async def _lifespan(app):
         dtype = torch.float16 if dtype_str == "float16" else torch.bfloat16
         logger.info("Loading Diffusers pipeline from %s (dtype=%s, type=%s)", model_path, dtype_str, _pipeline_type)
 
+        load_kwargs = {"torch_dtype": dtype}
+        if _pipeline_type == "ErnieImagePipeline":
+            # Skip the ~7GB prompt-enhancer LLM so ERNIE fits alongside the
+            # 122B; generation runs with use_pe=False. (Verified ~24GB resident.)
+            load_kwargs["pe"] = None
+            load_kwargs["pe_tokenizer"] = None
+
         loop = asyncio.get_event_loop()
         _pipeline = await loop.run_in_executor(
             None,
-            lambda: DiffusionPipeline.from_pretrained(model_path, torch_dtype=dtype),
+            lambda: DiffusionPipeline.from_pretrained(model_path, **load_kwargs),
         )
 
         # Move to GPU if available

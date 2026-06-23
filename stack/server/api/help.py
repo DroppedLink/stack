@@ -136,7 +136,7 @@ The Arbiter tracks unified memory (reads `/proc/meminfo`) to prevent OOM when la
 | `f5-tts` | tts | 6 GB | 8011 | F5-TTS with zero-shot voice cloning |
 | `ace-step` | music | 13 GB | 8012 | ACE-Step 1.5 music generation |
 | `qwen-122b` | llm | 75 GB | 8013 | Qwen 3.5 122B INT4 (vLLM) |
-| `flux-klein` | image_gen | 40 GB | 8014 | FLUX.2 Klein 9B (Diffusers) |
+| `ernie-image` | image_gen | 26 GB | 8014 | ERNIE-Image-Turbo (Diffusers) |
 
 **Example — start and poll:**
 ```bash

@@ -44,7 +44,7 @@ _db = None
 _config = None
 _arbiter = None
 
-_SERVICE_ID = "flux-klein"
+_SERVICE_ID = "ernie-image"
 
 
 def init_image_api(supervisor, db, config=None, arbiter=None):
