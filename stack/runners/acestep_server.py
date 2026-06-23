@@ -210,7 +210,7 @@ async def _wait_for_gradio(max_wait: float = 120) -> bool:
 
 
 async def _init_model():
-    """Initialize the DiT model and optional LM via Gradio's lambda_4 endpoint.
+    """Initialize the DiT model and optional LM via Gradio's lambda_6 endpoint.
 
     Uses SSE streaming to wait for the actual init result instead of
     a fixed sleep. Retries up to 3 times on failure.
@@ -238,7 +238,7 @@ async def _init_model():
             compile_flag, lm_backend, disable_compile,
         )
 
-        # lambda_4 expects 15 parameters matching the Service Configuration UI:
+        # lambda_6 expects 15 parameters matching the Service Configuration UI:
         #   [0] checkpoint_dir, [1] main_model, [2] device, [3] init_lm,
         #   [4] lm_model, [5] lm_backend, [6] flash_attn, [7] offload_cpu,
         #   [8] offload_dit_cpu, [9] compile_model, [10] int8_quant,
@@ -265,7 +265,7 @@ async def _init_model():
         for attempt in range(1, max_retries + 1):
             try:
                 logger.info("Model init attempt %d/%d", attempt, max_retries)
-                success = await _call_lambda_4(init_params)
+                success = await _call_lambda_6(init_params)
                 if success:
                     _model_ready = True
                     _init_error = None
@@ -305,14 +305,20 @@ async def _init_model():
             _gradio_process.kill()
 
 
-async def _call_lambda_4(params: list) -> bool:
-    """Call the Gradio lambda_4 (init) endpoint and stream the SSE result.
+async def _call_lambda_6(params: list) -> bool:
+    """Call the Gradio init endpoint and stream the SSE result.
+
+    NOTE: the gradio fn index ("lambda_N") is version-dependent — it shifts when
+    ACE-Step's UI changes. If init starts failing with a choices/validation
+    error, re-discover it from GET /gradio_api/info: the endpoint whose params
+    include "Checkpoint File" + "Main Model Path" (lambda_6 as of ACE-Step-1.5
+    @ 2026-06).
 
     Returns True if init succeeded, False otherwise.
     """
     async with httpx.AsyncClient(timeout=600) as client:
         resp = await client.post(
-            f"http://localhost:{_gradio_port}/gradio_api/call/lambda_4",
+            f"http://localhost:{_gradio_port}/gradio_api/call/lambda_6",
             json={"data": params},
             timeout=60,
         )
@@ -325,7 +331,7 @@ async def _call_lambda_4(params: list) -> bool:
         logger.info("Model init submitted (event_id=%s), streaming result...", event_id)
         async with client.stream(
             "GET",
-            f"http://localhost:{_gradio_port}/gradio_api/call/lambda_4/{event_id}",
+            f"http://localhost:{_gradio_port}/gradio_api/call/lambda_6/{event_id}",
             timeout=600,
         ) as stream:
             status_message = ""
@@ -337,7 +343,7 @@ async def _call_lambda_4(params: list) -> bool:
                     continue
 
                 if line.startswith("data: ") and status_message == "":
-                    # First return value from lambda_4 is the status textbox
+                    # First return value from lambda_6 is the status textbox
                     # Parse the first element of the returned tuple
                     try:
                         import json
