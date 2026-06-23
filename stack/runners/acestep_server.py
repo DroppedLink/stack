@@ -23,9 +23,13 @@ Key design decisions:
 - Eager model load at startup (``ACESTEP_NO_INIT=false``) so ``/health``
   reflects true readiness rather than "server up but model cold".
 
+LoRA: ACE-Step's REST schema has no per-request LoRA field, but the server
+exposes global adapter endpoints (POST /v1/lora/{load,unload,scale,toggle}).
+LoRA state is global to the loaded DiT, so before each generation we reconcile
+the loaded adapter to the requested ``lora_name`` (load/unload/scale) inside the
+generation lock that already serializes jobs on the single-worker queue.
+
 Limitations vs the old Gradio path:
-- Per-request LoRA is **not** exposed by the REST schema. ``lora_name`` is
-  accepted but ignored (logged as a warning). Plain generation is unaffected.
 - On aarch64, ACE-Step cannot encode MP3 (torchcodec is excluded on ARM and its
   MP3 path refuses to fall back to soundfile), so we render a soundfile-backed
   WAV and transcode to MP3 with the system ffmpeg to honor Stack's contract.
@@ -690,6 +694,71 @@ async def _resolve_and_transcode(file_fields: list[str], bitrate: str) -> list[s
     return mp3_files
 
 
+def _lora_dir_for(name: str) -> Optional[Path]:
+    """Resolve a LoRA adapter directory under the ACE-Step loras/ folder."""
+    acestep_dir = _find_acestep()
+    if not acestep_dir:
+        return None
+    d = acestep_dir / "loras" / name
+    return d if d.is_dir() else None
+
+
+async def _lora_call(path: str, payload: dict | None = None) -> tuple[bool, str]:
+    """POST to one of ACE-Step's /v1/lora/* endpoints; return (ok, message)."""
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(f"{_api_base()}{path}", json=payload or {})
+    try:
+        body = resp.json()
+    except ValueError:
+        return resp.status_code == 200, resp.text[:200]
+    if isinstance(body, dict):
+        msg = str(body.get("data") if body.get("data") is not None else body.get("error"))
+        ok = resp.status_code == 200 and body.get("error") is None and not msg.strip().startswith("❌")
+    else:
+        msg, ok = str(body), resp.status_code == 200
+    return ok, msg
+
+
+async def _ensure_lora(lora_name: str, lora_strength: float) -> None:
+    """Reconcile the globally-loaded LoRA adapter to the requested one.
+
+    LoRA is global model state on the single-worker queue, so callers must hold
+    ``_generation_lock``. Raises RuntimeError if a requested adapter is missing
+    or fails to load (so the generation fails loudly rather than silently
+    producing base-model output).
+    """
+    global _current_lora_name
+    requested = (lora_name or "").strip()
+
+    if not requested:
+        if _current_lora_name:
+            await _lora_call("/v1/lora/unload")
+            _current_lora_name = None
+        return
+
+    if requested == _current_lora_name:
+        await _lora_call("/v1/lora/scale", {"scale": float(lora_strength)})
+        return
+
+    lora_path = _lora_dir_for(requested)
+    if lora_path is None:
+        raise RuntimeError(f"LoRA '{requested}' not found in loras directory")
+
+    if _current_lora_name:
+        await _lora_call("/v1/lora/unload")
+        _current_lora_name = None
+
+    ok, msg = await _lora_call(
+        "/v1/lora/load", {"lora_path": str(lora_path), "adapter_name": requested}
+    )
+    if not ok:
+        raise RuntimeError(f"LoRA '{requested}' failed to load: {msg}")
+    await _lora_call("/v1/lora/scale", {"scale": float(lora_strength)})
+    await _lora_call("/v1/lora/toggle", {"use_lora": True})
+    _current_lora_name = requested
+    logger.info("LoRA active: %s (scale=%.2f)", requested, lora_strength)
+
+
 @app.post("/generate")
 async def generate(data: dict):
     """Generate music via ACE-Step's REST API.
@@ -706,19 +775,21 @@ async def generate(data: dict):
             status_code=503,
         )
 
-    # LoRA is not exposed by the REST schema — accept but ignore (don't fail).
-    lora_name = data.get("lora_name", "") or ""
-    if lora_name:
-        logger.warning(
-            "LoRA '%s' requested but the ACE-Step REST API does not support "
-            "per-request LoRA; generating without it.", lora_name,
-        )
-
-    # Serialize generations (the API queue is single-worker anyway).
+    # Serialize generations (the API queue is single-worker anyway). LoRA state
+    # is global to the worker, so reconcile it inside the same lock.
     async with _generation_lock:
         generation_id = str(uuid.uuid4())
         _current_generation_id = generation_id
-        _current_lora_name = None
+
+        try:
+            await _ensure_lora(
+                data.get("lora_name", "") or "",
+                float(data.get("lora_strength", 1.0) or 1.0),
+            )
+        except Exception as e:
+            _current_generation_id = None
+            logger.error("LoRA setup failed: %s", e)
+            return JSONResponse({"status": "error", "detail": str(e)}, status_code=400)
 
         try:
             payload = _build_release_payload(data)
