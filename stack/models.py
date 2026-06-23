@@ -454,16 +454,16 @@ class ImageConfig(BaseModel):
         description="Image height in pixels (256-2048)",
     )
     num_inference_steps: int = Field(
-        default=28,
+        default=8,
         ge=1,
         le=100,
-        description="Number of inference steps (1-100)",
+        description="Number of inference steps (1-100). Default 8 suits the distilled ERNIE-Image-Turbo.",
     )
     guidance_scale: float = Field(
-        default=3.5,
+        default=1.0,
         ge=0.0,
         le=50.0,
-        description="Guidance scale for generation (0.0-50.0)",
+        description="Guidance scale (0.0-50.0). Default 1.0 (no CFG) — required by the CFG-distilled ERNIE-Image-Turbo.",
     )
     seed: int | None = Field(
         default=None,
@@ -494,6 +494,10 @@ class ImageConfig(BaseModel):
     scheduler: str = Field(
         default="",
         description="Optional scheduler override",
+    )
+    enhance_prompt: bool = Field(
+        default=True,
+        description="Expand the prompt with the in-cluster LLM (122B) before generation. Falls back to the raw prompt if unavailable.",
     )
 
 

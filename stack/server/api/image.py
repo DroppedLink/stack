@@ -24,6 +24,7 @@ from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
 from stack.core.image_cache import image_cache
 from stack.core.paths import GENERATIONS_DIR, assert_within
+from stack.core.prompt_enhancer import enhance_image_prompt
 from stack.core.request_context import request_id
 from stack.core.supervisor import Supervisor
 from stack.database import Database
@@ -662,8 +663,21 @@ async def _run_generation_inner(
     try:
         await _db.update_image_generation_status(gen_id, "generating")
 
+        # Expand the prompt with the in-cluster LLM (replaces ERNIE's bundled PE).
+        # The stored config.prompt stays the user's original; only the render uses
+        # the enhanced text. Falls back to the raw prompt on any failure.
+        prompt_text = config.prompt
+        if getattr(config, "enhance_prompt", True) and prompt_text.strip():
+            enhanced = await enhance_image_prompt(prompt_text, config.width, config.height)
+            if enhanced:
+                logger.info(
+                    "Prompt enhanced for %s (%d -> %d chars)",
+                    gen_id, len(prompt_text), len(enhanced),
+                )
+                prompt_text = enhanced
+
         payload = {
-            "prompt": config.prompt,
+            "prompt": prompt_text,
             "negative_prompt": config.negative_prompt,
             "width": config.width,
             "height": config.height,
