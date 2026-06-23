@@ -317,17 +317,18 @@ async def llm_proxy(request: Request, path: str):
         return Response(content="LLM proxy timeout", status_code=504)
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    # Validate Origin header to prevent CSRF attacks
+    # Validate Origin header to prevent CSRF attacks. A request whose Origin is
+    # in the allowlist is a trusted same-origin dashboard client; the allowlist
+    # check is its guard (matching the unauthenticated dashboard REST routes).
     origin = ws.headers.get("origin")
+    origin_trusted = False
     if origin:
-        # Check against allowed CORS origins
         allowed_origins = _cors_cfg.server.cors_origins
-        origin_valid = False
         for allowed in allowed_origins:
             if allowed == "*" or origin == allowed:
-                origin_valid = True
+                origin_trusted = True
                 break
-        if not origin_valid:
+        if not origin_trusted:
             await ws.close(code=1008, reason="Invalid Origin")
             return
 
@@ -342,11 +343,14 @@ async def websocket_endpoint(ws: WebSocket):
         if auth_header.startswith("Bearer "):
             api_key = auth_header[7:]
 
-    # If keys are configured, validate the key (mirrors require_api_key)
+    # Require a key only for non-browser clients (no/untrusted Origin). The
+    # dashboard opens wss://.../ws with no key — browsers can't set WS headers —
+    # and is trusted via its allowlisted Origin above. Without this carve-out the
+    # server closes every dashboard socket with 1008, causing a reconnect loop
+    # (the blinking connection indicator).
     from stack.server.api.auth import _valid_keys, key_is_valid
-    if _valid_keys:
+    if _valid_keys and not origin_trusted:
         if not api_key:
-            # Keys configured but none provided
             await ws.close(code=1008, reason="API key required")
             return
         if not key_is_valid(api_key):
