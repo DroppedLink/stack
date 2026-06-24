@@ -5,13 +5,14 @@ Usage:
 """
 
 import argparse
+import asyncio
 import base64
 import importlib.util
 import io
 import logging
 import os
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -119,6 +120,78 @@ async def _resolve_ref_text(ref_text: str, custom_audio_path: str | None) -> str
     return _DEFAULT_REF_TEXT
 
 
+@contextmanager
+def _temp_ref_file(suffix: str, writer):
+    """Write uploaded reference audio to a NamedTemporaryFile, yielding its path.
+
+    ``writer`` is called with the open file handle to write the bytes. The temp
+    file is unlinked on exit. If writing fails, the partial file is cleaned up
+    before the exception propagates.
+    """
+    tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    try:
+        writer(tmp)
+        tmp.close()
+    except Exception:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+        raise
+    try:
+        yield tmp.name
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+async def _run_synthesis(text, ref_audio_path, ref_text, ref, params, tag, in_executor=False):
+    """Resolve ref text, run inference, normalize/trim, and log — shared by all endpoints.
+
+    ``params`` holds the per-request infer kwargs (speed, cfg_strength, nfe_step,
+    sway_sampling_coef, remove_silence, seed, cross_fade_duration). When
+    ``in_executor`` is True the (blocking) infer call runs in a thread executor.
+    Returns ``(audio, sr)``.
+    """
+    resolved_ref_text = await _resolve_ref_text(ref_text, ref_audio_path)
+    _tts_log.info("INFER [%s] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
+                 tag, text, resolved_ref_text, ref, params["cfg_strength"], params["nfe_step"], params["speed"])
+    logger.info("INFER [%s] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
+                 tag, text, resolved_ref_text, ref, params["cfg_strength"], params["nfe_step"], params["speed"])
+
+    def _infer():
+        return _pipeline.infer(
+            ref_file=ref,
+            ref_text=resolved_ref_text,
+            gen_text=text,
+            speed=params["speed"],
+            cfg_strength=params["cfg_strength"],
+            nfe_step=params["nfe_step"],
+            sway_sampling_coef=params["sway_sampling_coef"],
+            remove_silence=params["remove_silence"],
+            seed=params["seed"],
+            cross_fade_duration=params["cross_fade_duration"],
+        )
+
+    if in_executor:
+        loop = asyncio.get_event_loop()
+        audio, sr, _ = await loop.run_in_executor(None, _infer)
+    else:
+        audio, sr, _ = _infer()
+
+    audio = _normalize_volume(audio)
+    audio = _trim_hallucination(audio, sr, text)
+    _tts_log.info("INFER [%s] done — %.2fs audio, %d samples", tag, len(audio) / sr, len(audio))
+    logger.info("INFER [%s] done — %.2fs audio, %d samples", tag, len(audio) / sr, len(audio))
+    return audio, sr
+
+
+def _encode_wav(audio, sr) -> bytes:
+    """Encode audio to an in-memory WAV byte string."""
+    import soundfile as sf
+    buf = io.BytesIO()
+    sf.write(buf, audio, sr, format="WAV")
+    buf.seek(0)
+    return buf.read()
+
+
 class SynthesizeRequest(BaseModel):
     text: str
     ref_audio: str | None = None
@@ -166,59 +239,40 @@ async def synthesize_simple(request: SynthesizeRequest):
     if _pipeline is None:
         return Response(content='{"error": "Model not loaded"}', status_code=503, media_type="application/json")
 
-    ref_audio_path = None
-    try:
-        if request.ref_audio:
-            audio_bytes = base64.b64decode(request.ref_audio)
-            tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-            try:
-                tmp.write(audio_bytes)
-                tmp.close()
-                ref_audio_path = tmp.name
-            except Exception:
-                if os.path.exists(tmp.name):
-                    os.unlink(tmp.name)
-                raise
+    params = {
+        "speed": request.speed,
+        "cfg_strength": request.cfg_strength,
+        "nfe_step": request.nfe_step,
+        "sway_sampling_coef": request.sway_sampling_coef,
+        "remove_silence": request.remove_silence,
+        "seed": request.seed,
+        "cross_fade_duration": request.cross_fade_duration,
+    }
 
-        ref = ref_audio_path or _default_ref
+    if request.ref_audio:
+        audio_bytes = base64.b64decode(request.ref_audio)
+        with _temp_ref_file(".wav", lambda tmp: tmp.write(audio_bytes)) as ref_audio_path:
+            ref = ref_audio_path or _default_ref
+            if not ref:
+                return Response(content='{"error": "No reference audio available"}', status_code=503, media_type="application/json")
+            audio, sr = await _run_synthesis(
+                request.text, ref_audio_path, request.ref_text, ref, params, "speech",
+            )
+            wav = _encode_wav(audio, sr)
+    else:
+        ref = _default_ref
         if not ref:
             return Response(content='{"error": "No reference audio available"}', status_code=503, media_type="application/json")
-
-        resolved_ref_text = await _resolve_ref_text(request.ref_text, ref_audio_path)
-        _tts_log.info("INFER [speech] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
-                     request.text, resolved_ref_text, ref, request.cfg_strength, request.nfe_step, request.speed)
-        logger.info("INFER [speech] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
-                     request.text, resolved_ref_text, ref, request.cfg_strength, request.nfe_step, request.speed)
-        audio, sr, _ = _pipeline.infer(
-            ref_file=ref,
-            ref_text=resolved_ref_text,
-            gen_text=request.text,
-            speed=request.speed,
-            cfg_strength=request.cfg_strength,
-            nfe_step=request.nfe_step,
-            sway_sampling_coef=request.sway_sampling_coef,
-            remove_silence=request.remove_silence,
-            seed=request.seed,
-            cross_fade_duration=request.cross_fade_duration,
+        audio, sr = await _run_synthesis(
+            request.text, None, request.ref_text, ref, params, "speech",
         )
-        audio = _normalize_volume(audio)
-        audio = _trim_hallucination(audio, sr, request.text)
-        _tts_log.info("INFER [speech] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
-        logger.info("INFER [speech] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
+        wav = _encode_wav(audio, sr)
 
-        import soundfile as sf
-        buf = io.BytesIO()
-        sf.write(buf, audio, sr, format="WAV")
-        buf.seek(0)
-
-        return Response(
-            content=buf.read(),
-            media_type="audio/wav",
-            headers={"Content-Disposition": "attachment; filename=speech.wav"},
-        )
-    finally:
-        if ref_audio_path:
-            Path(ref_audio_path).unlink(missing_ok=True)
+    return Response(
+        content=wav,
+        media_type="audio/wav",
+        headers={"Content-Disposition": "attachment; filename=speech.wav"},
+    )
 
 
 @app.post("/v1/audio/speech/upload")
@@ -237,60 +291,40 @@ async def synthesize_upload(
     if _pipeline is None:
         return Response(content='{"error": "Model not loaded"}', status_code=503, media_type="application/json")
 
-    seed_val = int(seed) if seed and seed.strip().isdigit() else None
+    params = {
+        "speed": speed,
+        "cfg_strength": cfg_strength,
+        "nfe_step": nfe_step,
+        "sway_sampling_coef": sway_sampling_coef,
+        "remove_silence": remove_silence,
+        "seed": int(seed) if seed and seed.strip().isdigit() else None,
+        "cross_fade_duration": cross_fade_duration,
+    }
 
-    ref_audio_path = None
-    try:
-        if ref_audio:
-            suffix = Path(ref_audio.filename or ".wav").suffix
-            tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-            try:
-                tmp.write(await ref_audio.read())
-                tmp.close()
-                ref_audio_path = tmp.name
-            except Exception:
-                if os.path.exists(tmp.name):
-                    os.unlink(tmp.name)
-                raise
-
-        ref = ref_audio_path or _default_ref
+    if ref_audio:
+        suffix = Path(ref_audio.filename or ".wav").suffix
+        data = await ref_audio.read()
+        with _temp_ref_file(suffix, lambda tmp: tmp.write(data)) as ref_audio_path:
+            ref = ref_audio_path or _default_ref
+            if not ref:
+                return Response(content='{"error": "No reference audio available"}', status_code=503, media_type="application/json")
+            audio, sr = await _run_synthesis(
+                text, ref_audio_path, ref_text, ref, params, "upload",
+            )
+            wav = _encode_wav(audio, sr)
+    else:
+        ref = _default_ref
         if not ref:
             return Response(content='{"error": "No reference audio available"}', status_code=503, media_type="application/json")
-
-        resolved_ref_text = await _resolve_ref_text(ref_text, ref_audio_path)
-        _tts_log.info("INFER [upload] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
-                     text, resolved_ref_text, ref, cfg_strength, nfe_step, speed)
-        logger.info("INFER [upload] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
-                     text, resolved_ref_text, ref, cfg_strength, nfe_step, speed)
-        audio, sr, _ = _pipeline.infer(
-            ref_file=ref,
-            ref_text=resolved_ref_text,
-            gen_text=text,
-            speed=speed,
-            cfg_strength=cfg_strength,
-            nfe_step=nfe_step,
-            sway_sampling_coef=sway_sampling_coef,
-            remove_silence=remove_silence,
-            seed=seed_val,
-            cross_fade_duration=cross_fade_duration,
+        audio, sr = await _run_synthesis(
+            text, None, ref_text, ref, params, "upload",
         )
-        audio = _normalize_volume(audio)
-        audio = _trim_hallucination(audio, sr, text)
-        _tts_log.info("INFER [upload] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
-        logger.info("INFER [upload] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
+        wav = _encode_wav(audio, sr)
 
-        import soundfile as sf
-        buf = io.BytesIO()
-        sf.write(buf, audio, sr, format="WAV")
-        buf.seek(0)
-
-        return Response(
-            content=buf.read(),
-            media_type="audio/wav",
-        )
-    finally:
-        if ref_audio_path:
-            Path(ref_audio_path).unlink(missing_ok=True)
+    return Response(
+        content=wav,
+        media_type="audio/wav",
+    )
 
 
 @app.post("/v1/audio/speech/stream")
@@ -311,74 +345,50 @@ async def synthesize_stream(
     if _pipeline is None:
         return Response(content='{"error": "Model not loaded"}', status_code=503, media_type="application/json")
 
-    import asyncio
-    seed_val = int(seed) if seed and seed.strip().isdigit() else None
+    params = {
+        "speed": speed,
+        "cfg_strength": cfg_strength,
+        "nfe_step": nfe_step,
+        "sway_sampling_coef": sway_sampling_coef,
+        "remove_silence": remove_silence,
+        "seed": int(seed) if seed and seed.strip().isdigit() else None,
+        "cross_fade_duration": cross_fade_duration,
+    }
 
-    ref_audio_path = None
-    try:
-        if ref_audio:
-            suffix = Path(ref_audio.filename or ".wav").suffix
-            tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-            try:
-                tmp.write(await ref_audio.read())
-                tmp.close()
-                ref_audio_path = tmp.name
-            except Exception:
-                if os.path.exists(tmp.name):
-                    os.unlink(tmp.name)
-                raise
-
-        ref = ref_audio_path or _default_ref
+    if ref_audio:
+        suffix = Path(ref_audio.filename or ".wav").suffix
+        data = await ref_audio.read()
+        with _temp_ref_file(suffix, lambda tmp: tmp.write(data)) as ref_audio_path:
+            ref = ref_audio_path or _default_ref
+            if not ref:
+                return Response(content='{"error": "No reference audio available"}', status_code=503, media_type="application/json")
+            audio, sr = await _run_synthesis(
+                text, ref_audio_path, ref_text, ref, params, "stream", in_executor=True,
+            )
+            wav = _encode_wav(audio, sr)
+    else:
+        ref = _default_ref
         if not ref:
             return Response(content='{"error": "No reference audio available"}', status_code=503, media_type="application/json")
-
-        resolved_ref_text = await _resolve_ref_text(ref_text, ref_audio_path)
-        _tts_log.info("INFER [stream] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
-                     text, resolved_ref_text, ref, cfg_strength, nfe_step, speed)
-        logger.info("INFER [stream] gen_text=%r  ref_text=%r  ref_file=%r  cfg=%.1f  nfe=%d  speed=%.1f",
-                     text, resolved_ref_text, ref, cfg_strength, nfe_step, speed)
-        # Run inference in executor to not block
-        loop = asyncio.get_event_loop()
-        audio, sr, _ = await loop.run_in_executor(
-            None,
-            lambda: _pipeline.infer(
-                ref_file=ref,
-                ref_text=resolved_ref_text,
-                gen_text=text,
-                speed=speed,
-                cfg_strength=cfg_strength,
-                nfe_step=nfe_step,
-                sway_sampling_coef=sway_sampling_coef,
-                remove_silence=remove_silence,
-                seed=seed_val,
-                cross_fade_duration=cross_fade_duration,
-            ),
+        audio, sr = await _run_synthesis(
+            text, None, ref_text, ref, params, "stream", in_executor=True,
         )
-        audio = _normalize_volume(audio)
-        audio = _trim_hallucination(audio, sr, text)
-        _tts_log.info("INFER [stream] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
-        logger.info("INFER [stream] done — %.2fs audio, %d samples", len(audio) / sr, len(audio))
+        wav = _encode_wav(audio, sr)
 
-        import soundfile as sf
-        buf = io.BytesIO()
-        sf.write(buf, audio, sr, format="WAV")
-        buf.seek(0)
+    buf = io.BytesIO(wav)
 
-        async def chunk_generator():
-            while True:
-                chunk = buf.read(chunk_size)
-                if not chunk:
-                    break
-                yield chunk
+    async def chunk_generator():
+        while True:
+            chunk = buf.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
 
-        return StreamingResponse(
-            chunk_generator(),
-            media_type="audio/wav",
-            headers={"X-Sample-Rate": str(sr), "X-Duration": str(round(len(audio) / sr, 2))},
-        )
-    finally:
-        if ref_audio_path:
-            Path(ref_audio_path).unlink(missing_ok=True)
+    return StreamingResponse(
+        chunk_generator(),
+        media_type="audio/wav",
+        headers={"X-Sample-Rate": str(sr), "X-Duration": str(round(len(audio) / sr, 2))},
+    )
 
 
 @app.get("/health")

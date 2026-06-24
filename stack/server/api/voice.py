@@ -2,7 +2,6 @@ import asyncio
 import base64
 import json
 import logging
-import subprocess
 import struct
 import time
 import uuid
@@ -15,10 +14,11 @@ from fastapi.responses import Response
 from stack.config import StackConfig
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
+from stack.core.media_serving import convert_audio_format
 from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.server.api.services import _get_service_endpoint
-from stack.server.api.voice_presets import _voices_dir, _load_preset_audio
+from stack.server.api.voice_presets import _load_preset_audio
 from stack.core.tts_cache import tts_cache
 from stack.server.dependencies import (
     _get_config,
@@ -498,28 +498,9 @@ async def synthesize_speech(
     )
 
     # Audio format conversion (wav → mp3/ogg)
-    format_map = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
-    if output_format not in format_map:
-        raise HTTPException(422, f"Unsupported format '{output_format}'. Use: wav, mp3, ogg")
-
-    if output_format != "wav":
-        try:
-            proc = subprocess.run(
-                ["ffmpeg", "-y", "-i", "pipe:0", "-f", output_format,
-                 "-codec:a", "libmp3lame" if output_format == "mp3" else "libvorbis",
-                 "-q:a", "4" if output_format == "mp3" else "",
-                 "pipe:1"],
-                input=audio_bytes,
-                capture_output=True,
-                timeout=15,
-            )
-            if proc.returncode != 0:
-                _logger.warning("ffmpeg conversion failed: %s", proc.stderr.decode()[:200])
-            else:
-                audio_bytes = proc.stdout
-                content_type = format_map[output_format]
-        except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
-            _logger.warning("Audio conversion failed, returning WAV: %s", exc)
+    audio_bytes, content_type = convert_audio_format(
+        audio_bytes, content_type, output_format, logger=_logger
+    )
 
     elapsed = round((time.monotonic() - t0) * 1000)
     _logger.info("SYNTHESIZE text=%r elapsed=%dms", text[:100], elapsed)

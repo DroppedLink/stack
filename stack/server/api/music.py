@@ -3,30 +3,23 @@ import ipaddress
 import json
 import logging
 import re
-import shutil
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import FileResponse, StreamingResponse
 
 from stack.config import StackConfig
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
-from stack.core.audio_processor import (
-    convert_format,
-    generate_waveform_png,
-    get_audio_metadata,
-    normalize_volume,
-    apply_fade,
-)
-from stack.core.lyrics_normalizer import normalize_lyrics
+from stack.core.lora import scan_loras
+from stack.core.media_serving import convert_or_serve_audio, serve_waveform
 from stack.core.music_cache import music_cache
+from stack.core.music_generation import run_acestep_generation
 from stack.core.music_queue import music_queue
 from stack.core.paths import GENERATIONS_DIR, assert_within
 from stack.core.request_context import request_id
@@ -39,9 +32,6 @@ from stack.models import (
     MusicHistoryUpdateRequest,
     MusicPresetCreateRequest,
     MusicPresetUpdateRequest,
-    MusicPreset,
-    MusicGeneration,
-    LoRAModel,
 )
 from stack.server.api.services import _get_service_endpoint
 from stack.server.dependencies import (
@@ -265,35 +255,7 @@ def _find_lora_dir() -> Path | None:
 
 @router.get("/music/loras")
 async def list_loras(limit: int = 50, offset: int = 0):
-    lora_dir = _find_lora_dir()
-    if not lora_dir:
-        return []
-    results = []
-    for d in sorted(lora_dir.iterdir()):
-        if not d.is_dir():
-            continue
-        has_config = (d / "adapter_config.json").exists()
-        has_weights = (d / "adapter_model.safetensors").exists() or (d / "pytorch_lora_weights.safetensors").exists()
-        if not has_config or not has_weights:
-            continue
-        weights_path = d / "adapter_model.safetensors" if (d / "adapter_model.safetensors").exists() else d / "pytorch_lora_weights.safetensors"
-        meta = {}
-        meta_path = d / "meta.json"
-        if meta_path.exists():
-            try:
-                meta = json.loads(meta_path.read_text())
-            except json.JSONDecodeError:
-                pass
-        model_size = weights_path.stat().st_size / (1024 * 1024)
-        results.append(LoRAModel(
-            name=d.name,
-            display_name=meta.get("display_name", d.name),
-            trigger_words=meta.get("trigger_words", ""),
-            strength=meta.get("recommended_strength", 1.0),
-            size_mb=round(model_size, 1),
-            description=meta.get("description", ""),
-        ))
-    return results[offset:offset + limit]
+    return scan_loras(_find_lora_dir())[offset:offset + limit]
 
 
 # --- Presets ---
@@ -459,46 +421,7 @@ async def get_generation_audio(
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
 
-    # Handle format conversion
-    format_map = {
-        "wav": "audio/wav",
-        "mp3": "audio/mpeg",
-        "ogg": "audio/ogg",
-        "flac": "audio/flac",
-    }
-
-    if output_format not in format_map:
-        raise HTTPException(422, f"Unsupported format '{output_format}'. Use: wav, mp3, ogg, flac")
-
-    # If requested format matches source (MP3), serve directly with Range support
-    if output_format == "mp3" and path.suffix == ".mp3":
-        return FileResponse(
-            str(path),
-            media_type="audio/mpeg",
-            filename=path.name,
-            content_disposition_type="inline",
-        )
-
-    # Convert to requested format
-    try:
-        audio_bytes = await convert_format(path, output_format)
-        return Response(
-            content=audio_bytes,
-            media_type=format_map[output_format],
-            headers={
-                "Content-Disposition": f"inline; filename=\"{path.stem}.{output_format}\"",
-                "X-Output-Format": output_format,
-            },
-        )
-    except Exception as e:
-        logger.error("Audio conversion failed for %s: %s", gen_id, e)
-        # Fallback to original file
-        return FileResponse(
-            str(path),
-            media_type="audio/mpeg",
-            filename=path.name,
-            content_disposition_type="inline",
-        )
+    return await convert_or_serve_audio(path, output_format, fallback_on_error=True)
 
 
 @router.get("/music/generate/{gen_id}/waveform")
@@ -516,28 +439,7 @@ async def get_generation_waveform(gen_id: str, db: Database = Depends(get_db)):
     if not path.exists():
         raise HTTPException(404, "Audio file not found")
 
-    waveform_path = _WAVEFORM_DIR / f"{gen_id}.png"
-
-    # Check if waveform already exists
-    if waveform_path.exists():
-        return FileResponse(
-            str(waveform_path),
-            media_type="image/png",
-            filename=waveform_path.name,
-        )
-
-    # Generate waveform on first request
-    try:
-        waveform_bytes = await generate_waveform_png(path)
-        waveform_path.write_bytes(waveform_bytes)
-        return Response(
-            content=waveform_bytes,
-            media_type="image/png",
-            headers={"X-Waveform-Generated": "true"},
-        )
-    except Exception as e:
-        logger.error("Waveform generation failed for %s: %s", gen_id, e)
-        raise HTTPException(500, f"Waveform generation failed: {e}")
+    return await serve_waveform(path, _WAVEFORM_DIR, gen_id)
 
 
 @router.post("/music/generate/batch")
@@ -651,23 +553,6 @@ async def schedule_music_generation(
     }
 
 
-def _build_acestep_caption(config: MusicConfig) -> str:
-    if config.caption:
-        return config.caption
-    parts = []
-    if config.genre:
-        parts.append(config.genre)
-    if config.sub_style:
-        parts.append(f"in the style of {config.sub_style}")
-    if config.mood:
-        parts.append(f"{config.mood} mood")
-    if config.instrumentation:
-        parts.append(f"featuring {config.instrumentation}")
-    if config.vocal_description:
-        parts.append(f"with {config.vocal_description}")
-    return ", ".join(parts) if parts else "Pop music"
-
-
 async def _run_generation(
     gen_id: str,
     config: MusicConfig,
@@ -677,6 +562,10 @@ async def _run_generation(
     queued_at: float | None = None,
 ):
     """Run ACE-Step generation in background via the runner's /generate endpoint.
+
+    Thin wrapper around the shared ``run_acestep_generation`` core: applies the
+    600s timeout and emits the timeout/failure activity rows + latency metrics
+    that are specific to the internal background path.
 
     Args:
         gen_id: Generation ID
@@ -696,7 +585,9 @@ async def _run_generation(
 
     try:
         await asyncio.wait_for(
-            _run_generation_inner(gen_id, config, gen_dir, acestep_base, queue_latency),
+            run_acestep_generation(
+                db, gen_id, config, gen_dir, acestep_base, queued_at=queued_at,
+            ),
             timeout=600,
         )
     except asyncio.TimeoutError:
@@ -725,175 +616,6 @@ async def _run_generation(
             status="error",
             metadata={"gen_id": gen_id},
         )
-
-
-async def _run_generation_inner(
-    gen_id: str,
-    config: MusicConfig,
-    gen_dir: Path,
-    acestep_base: str,
-    queue_latency: float = 0,
-):
-    """Inner generation logic, called with a timeout wrapper.
-
-    Args:
-        gen_id: Generation ID
-        config: Music configuration
-        gen_dir: Output directory
-        acestep_base: ACE-Step runner base URL
-        queue_latency: Time spent in queue (seconds)
-    """
-    generation_start = time.monotonic()
-    db = _get_db()
-    try:
-        await db.update_music_generation_status(gen_id, "generating")
-
-        caption = _build_acestep_caption(config)
-        bpm = int(config.tempo) if config.tempo.isdigit() else 120
-        duration = max(10, min(config.duration, 600)) if config.duration else 180
-
-        lang_map = {
-            "English": "en", "Spanish": "es", "French": "fr", "German": "de",
-            "Japanese": "ja", "Korean": "ko", "Chinese": "zh", "Portuguese": "pt",
-            "Italian": "it", "Russian": "ru", "Arabic": "ar", "Hindi": "hi",
-            "Turkish": "tr", "Thai": "th", "Vietnamese": "vi", "Indonesian": "id",
-            "Dutch": "nl", "Polish": "pl", "Swedish": "sv", "Czech": "cs",
-        }
-        vocal_lang = lang_map.get(config.language, "unknown")
-
-        # Normalize lyrics
-        if config.instrumental:
-            lyrics = "[Instrumental]"
-        else:
-            lyrics = config.lyrics or ""
-            if lyrics:
-                try:
-                    lyrics = normalize_lyrics(lyrics)
-                    logger.debug("Lyrics normalized for generation %s", gen_id)
-                except Exception as e:
-                    logger.warning("Lyrics normalization failed: %s", e)
-
-        key_map = {"4/4": "4", "3/4": "3", "6/8": "6", "2/4": "2"}
-
-        async with httpx.AsyncClient(timeout=600) as client:
-            resp = await client.post(
-                f"{acestep_base}/generate",
-                json={
-                    "caption": caption,
-                    "lyrics": lyrics,
-                    "bpm": bpm,
-                    "duration": duration,
-                    "language": vocal_lang,
-                    "batch_size": 1,
-                    "key": config.key,
-                    "time_signature": key_map.get(config.time_signature, config.time_signature.replace("/", "") if config.time_signature else ""),
-                    "inference_steps": config.inference_steps,
-                    "guidance_scale": config.guidance_scale,
-                    "negative_prompt": config.negative_prompt,
-                    "solver": config.solver,
-                    "bitrate": config.bitrate,
-                    "lora_name": config.lora_name,
-                    "lora_strength": config.lora_strength,
-                },
-                timeout=600,
-            )
-
-            if resp.status_code != 200:
-                logger.error("ACE-Step runner returned %d for %s: %s", resp.status_code, gen_id, resp.text[:200])
-                await db.update_music_generation_status(gen_id, "failed")
-                return
-
-            body = resp.json()
-            files = body.get("files", [])
-
-            if not files:
-                logger.error("No files in ACE-Step response for %s", gen_id)
-                await db.update_music_generation_status(gen_id, "failed")
-                return
-
-            src_path = Path(files[0])
-            if not src_path.exists():
-                logger.error("Output file not found: %s", src_path)
-                await db.update_music_generation_status(gen_id, "failed")
-                return
-
-            output_path = gen_dir / f"{gen_id}.mp3"
-            shutil.copy2(str(src_path), output_path)
-
-            # Post-processing: normalize volume
-            try:
-                normalized_path = await normalize_volume(str(output_path))
-                if Path(normalized_path).exists():
-                    shutil.move(normalized_path, str(output_path))
-                    logger.info("Applied volume normalization to %s", gen_id)
-            except Exception as e:
-                logger.warning("Volume normalization failed for %s: %s", gen_id, e)
-
-            # Post-processing: fade in/out (if specified in config)
-            fade_in = getattr(config, 'fade_in', 0.0)
-            fade_out = getattr(config, 'fade_out', 0.0)
-            if fade_in > 0 or fade_out > 0:
-                try:
-                    faded_path = await apply_fade(str(output_path), fade_in, fade_out)
-                    if Path(faded_path).exists() and str(faded_path) != str(output_path):
-                        shutil.move(str(faded_path), str(output_path))
-                        logger.info("Applied fade in/out to %s", gen_id)
-                except Exception as e:
-                    logger.warning("Fade processing failed for %s: %s", gen_id, e)
-
-            generation_complete = time.monotonic()
-            generation_latency = generation_complete - generation_start
-            total_latency = queue_latency + generation_latency
-
-            # Store latency metrics in metadata
-            metadata = {
-                "gen_id": gen_id,
-                "genre": config.genre,
-                "output": str(output_path),
-                "queue_latency_seconds": round(queue_latency, 2),
-                "generation_latency_seconds": round(generation_latency, 2),
-                "total_latency_seconds": round(total_latency, 2),
-            }
-
-            await db.update_music_generation_status(gen_id, "completed", str(output_path))
-            await db.log_activity(
-                "generation",
-                f"Music generation completed: {config.title or 'Untitled'}",
-                description=f"Genre: {config.genre or 'N/A'}, Duration: {config.duration}s, Time: {total_latency:.1f}s",
-                service_id="ace-step",
-                status="success",
-                metadata=metadata,
-            )
-
-            # Cache the result if deterministic (seeded)
-            seed = getattr(config, 'seed', None)
-            if seed is not None:
-                try:
-                    music_cache.put(
-                        caption=config.caption or "",
-                        lyrics=config.lyrics or "",
-                        bpm=bpm,
-                        duration=duration,
-                        key=config.key or "",
-                        time_signature=config.time_signature or "",
-                        seed=seed,
-                        generation_id=gen_id,
-                        audio_path=str(output_path),
-                        lora_name=config.lora_name or None,
-                        lora_strength=config.lora_strength,
-                    )
-                    logger.info("Cached generation %s with seed=%s", gen_id, seed)
-                except Exception as e:
-                    logger.warning("Failed to cache generation %s: %s", gen_id, e)
-
-            logger.info(
-                "Generation %s completed: queue=%.1fs, generation=%.1fs, total=%.1fs",
-                gen_id, queue_latency, generation_latency, total_latency,
-            )
-
-    except Exception as e:
-        logger.error("Music generation failed for %s: %s", gen_id, e)
-        await db.update_music_generation_status(gen_id, "failed")
 
 
 # --- History ---

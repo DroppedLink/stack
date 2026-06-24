@@ -1,6 +1,5 @@
 import json
 import logging
-import subprocess
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
@@ -13,10 +12,12 @@ from stack.config import StackConfig
 from stack.server.api.voice import MAX_AUDIO_SIZE, MAX_TEXT_SIZE, normalize_tts_text
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
+from stack.core.media_serving import convert_audio_format
 from stack.core.paths import safe_join
 from stack.core.supervisor import Supervisor
 from stack.database import Database
 from stack.server.api.auth import require_api_key
+from stack.server.api.services import _get_service_endpoint
 from stack.server.api.voice_presets import _voices_dir as _voices_dir_fn
 from stack.server.dependencies import get_arbiter, get_config, get_db, get_supervisor
 
@@ -39,17 +40,41 @@ def init_voice_api(*args, **kwargs):  # back-compat no-op; deps come via Depends
     pass
 
 
-def _get_service_endpoint(supervisor: Supervisor, service_id: str) -> str | None:
-    info = supervisor.get_info(service_id)
-    if info and info.process.returncode is None:
-        return f"http://localhost:{info.port}"
-    return None
+def _resolve_preset(preset_id: str) -> tuple[str, bytes | None, str]:
+    """Resolve a preset to (ref_text, ref_audio_bytes, ref_audio_filename).
+
+    Mirrors the inline manifest lookup shared by the synthesize endpoints:
+    returns defaults when ``preset_id`` is empty or no manifest exists, raises
+    404 for an unknown preset and 400 for an unsafe audio path.
+    """
+    ref_text = ""
+    ref_audio_bytes = None
+    ref_audio_filename = "ref.wav"
+
+    if preset_id:
+        voices_dir = _voices_dir_fn()
+        manifest_path = voices_dir / "manifest.json"
+        if manifest_path.exists():
+            manifest = json.loads(manifest_path.read_text())
+            preset = next((p for p in manifest.get("presets", []) if p["id"] == preset_id), None)
+            if not preset:
+                raise HTTPException(404, f"Preset '{preset_id}' not found")
+            ref_text = preset.get("ref_text", "")
+            try:
+                audio_path = safe_join(voices_dir, preset["file"])
+            except ValueError:
+                raise HTTPException(400, "Invalid preset audio path")
+            if audio_path.exists():
+                ref_audio_bytes = audio_path.read_bytes()
+                ref_audio_filename = audio_path.name
+
+    return ref_text, ref_audio_bytes, ref_audio_filename
 
 
 @router.get("/health")
 async def health_check(supervisor: Supervisor = Depends(get_supervisor)):
-    stt_endpoint = _get_service_endpoint(supervisor, "whisper-stt")
-    tts_endpoint = _get_service_endpoint(supervisor, "f5-tts")
+    stt_endpoint = _get_service_endpoint("whisper-stt", supervisor)
+    tts_endpoint = _get_service_endpoint("f5-tts", supervisor)
     result = {
         "stt": "running" if stt_endpoint else "down",
         "tts": "running" if tts_endpoint else "down",
@@ -93,7 +118,7 @@ async def external_synthesize(
     if not success:
         raise HTTPException(503, err)
 
-    endpoint = _get_service_endpoint(supervisor, "f5-tts")
+    endpoint = _get_service_endpoint("f5-tts", supervisor)
     if not endpoint:
         raise HTTPException(409, "F5-TTS service is not running")
 
@@ -104,26 +129,7 @@ async def external_synthesize(
     text = normalize_tts_text(await db.apply_pronunciations(req.text))
 
     # Resolve preset if specified
-    ref_text = ""
-    ref_audio_bytes = None
-    ref_audio_filename = "ref.wav"
-
-    if req.preset_id:
-        voices_dir = _voices_dir_fn()
-        manifest_path = voices_dir / "manifest.json"
-        if manifest_path.exists():
-            manifest = json.loads(manifest_path.read_text())
-            preset = next((p for p in manifest.get("presets", []) if p["id"] == req.preset_id), None)
-            if not preset:
-                raise HTTPException(404, f"Preset '{req.preset_id}' not found")
-            ref_text = preset.get("ref_text", "")
-            try:
-                audio_path = safe_join(voices_dir, preset["file"])
-            except ValueError:
-                raise HTTPException(400, "Invalid preset audio path")
-            if audio_path.exists():
-                ref_audio_bytes = audio_path.read_bytes()
-                ref_audio_filename = audio_path.name
+    ref_text, ref_audio_bytes, ref_audio_filename = _resolve_preset(req.preset_id)
 
     data = {
         "text": text,
@@ -153,28 +159,9 @@ async def external_synthesize(
     content_type = resp.headers.get("content-type", "audio/wav")
 
     # Audio format conversion (wav → mp3/ogg)
-    format_map = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg"}
-    if req.output_format not in format_map:
-        raise HTTPException(422, f"Unsupported format '{req.output_format}'. Use: wav, mp3, ogg")
-
-    if req.output_format != "wav":
-        try:
-            proc = subprocess.run(
-                ["ffmpeg", "-y", "-i", "pipe:0", "-f", req.output_format,
-                 "-codec:a", "libmp3lame" if req.output_format == "mp3" else "libvorbis",
-                 "-q:a", "4" if req.output_format == "mp3" else "",
-                 "pipe:1"],
-                input=audio_bytes,
-                capture_output=True,
-                timeout=15,
-            )
-            if proc.returncode != 0:
-                _logger.warning("ffmpeg conversion failed: %s", proc.stderr.decode()[:200])
-            else:
-                audio_bytes = proc.stdout
-                content_type = format_map[req.output_format]
-        except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
-            _logger.warning("Audio conversion failed, returning WAV: %s", exc)
+    audio_bytes, content_type = convert_audio_format(
+        audio_bytes, content_type, req.output_format, logger=_logger
+    )
 
     return Response(
         content=audio_bytes,
@@ -198,7 +185,7 @@ async def external_synthesize_stream(
     if not success:
         raise HTTPException(503, err)
 
-    endpoint = _get_service_endpoint(supervisor, "f5-tts")
+    endpoint = _get_service_endpoint("f5-tts", supervisor)
     if not endpoint:
         raise HTTPException(409, "F5-TTS service is not running")
 
@@ -208,26 +195,7 @@ async def external_synthesize_stream(
     text = normalize_tts_text(await db.apply_pronunciations(req.text))
 
     # Resolve preset if specified
-    ref_text = ""
-    ref_audio_bytes = None
-    ref_audio_filename = "ref.wav"
-
-    if req.preset_id:
-        voices_dir = _voices_dir_fn()
-        manifest_path = voices_dir / "manifest.json"
-        if manifest_path.exists():
-            manifest = json.loads(manifest_path.read_text())
-            preset = next((p for p in manifest.get("presets", []) if p["id"] == req.preset_id), None)
-            if not preset:
-                raise HTTPException(404, f"Preset '{req.preset_id}' not found")
-            ref_text = preset.get("ref_text", "")
-            try:
-                audio_path = safe_join(voices_dir, preset["file"])
-            except ValueError:
-                raise HTTPException(400, "Invalid preset audio path")
-            if audio_path.exists():
-                ref_audio_bytes = audio_path.read_bytes()
-                ref_audio_filename = audio_path.name
+    ref_text, ref_audio_bytes, ref_audio_filename = _resolve_preset(req.preset_id)
 
     data = {
         "text": text,
@@ -289,7 +257,7 @@ async def external_transcribe(
     if not success:
         raise HTTPException(503, err)
 
-    endpoint = _get_service_endpoint(supervisor, "whisper-stt")
+    endpoint = _get_service_endpoint("whisper-stt", supervisor)
     if not endpoint:
         raise HTTPException(409, "Whisper STT service is not running")
 

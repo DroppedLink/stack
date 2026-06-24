@@ -5,8 +5,8 @@ Only caches deterministic generations (where seed is set).
 """
 import hashlib
 import logging
-import time
-from collections import OrderedDict
+
+from stack.core._lru_cache import LRUCache
 
 logger = logging.getLogger("stack.music")
 
@@ -15,9 +15,8 @@ class MusicCache:
     """LRU cache for music generation results. Thread-safe for asyncio (single-threaded event loop)."""
 
     def __init__(self, max_size: int = 50, ttl_seconds: int = 7200):
-        self._cache: OrderedDict[str, tuple[str, str, float]] = OrderedDict()  # key -> (generation_id, audio_path, timestamp)
-        self._max_size = max_size
-        self._ttl = ttl_seconds
+        # value -> (generation_id, audio_path)
+        self._cache: LRUCache[tuple[str, str]] = LRUCache(max_size, ttl_seconds)
 
     def _make_key(
         self,
@@ -56,16 +55,11 @@ class MusicCache:
             return None
 
         key = self._make_key(caption, lyrics, bpm, duration, key, time_signature, seed, lora_name, lora_strength)
-        if key in self._cache:
-            gen_id, audio_path, ts = self._cache[key]
-            if time.monotonic() - ts < self._ttl:
-                self._cache.move_to_end(key)  # LRU
-                logger.debug("Music cache hit: %s -> %s", key, gen_id)
-                return gen_id, audio_path
-            else:
-                del self._cache[key]  # expired
-                logger.debug("Music cache entry expired: %s", key)
-        return None
+        result = self._cache.get_by_key(key)
+        if result is not None:
+            gen_id, _audio_path = result
+            logger.debug("Music cache hit: %s -> %s", key, gen_id)
+        return result
 
     def put(
         self,
@@ -90,11 +84,9 @@ class MusicCache:
             return
 
         key = self._make_key(caption, lyrics, bpm, duration, key, time_signature, seed, lora_name, lora_strength)
-        self._cache[key] = (generation_id, audio_path, time.monotonic())
-        self._cache.move_to_end(key)
-        while len(self._cache) > self._max_size:
-            evicted = self._cache.popitem(last=False)  # evict oldest
-            logger.debug("Music cache evicted: %s", evicted[0])
+        evicted = self._cache.put_by_key(key, (generation_id, audio_path))
+        for evicted_key in evicted:
+            logger.debug("Music cache evicted: %s", evicted_key)
         logger.debug("Music cache stored: %s -> %s", key, generation_id)
 
     def clear(self):
@@ -105,7 +97,7 @@ class MusicCache:
     @property
     def size(self) -> int:
         """Return current cache size."""
-        return len(self._cache)
+        return self._cache.size
 
 
 # Module-level singleton

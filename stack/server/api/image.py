@@ -6,7 +6,6 @@ and presets. Follows the same patterns as music.py.
 
 import asyncio
 import io
-import json
 import logging
 import shutil
 import time
@@ -23,6 +22,8 @@ from stack.config import StackConfig
 from stack.core.arbiter import Arbiter
 from stack.core.autostart import ensure_service_running
 from stack.core.image_cache import image_cache
+from stack.core.lora import scan_loras
+from stack.core.media_serving import serve_image_with_format
 from stack.core.paths import GENERATIONS_DIR, assert_within
 from stack.core.prompt_enhancer import enhance_image_prompt
 from stack.core.request_context import request_id
@@ -31,11 +32,9 @@ from stack.database import Database
 from stack.models import (
     ImageConfig,
     ImageGenerateRequest,
-    ImageGeneration,
     ImageHistoryUpdateRequest,
     ImagePresetCreateRequest,
     ImagePresetUpdateRequest,
-    LoRAModel,
 )
 from stack.server.api.services import _get_service_endpoint
 from stack.server.dependencies import (
@@ -211,35 +210,7 @@ def _find_lora_dir() -> Path | None:
 
 @router.get("/image/loras")
 async def list_loras(limit: int = 50, offset: int = 0):
-    lora_dir = _find_lora_dir()
-    if not lora_dir:
-        return []
-    results = []
-    for d in sorted(lora_dir.iterdir()):
-        if not d.is_dir():
-            continue
-        has_config = (d / "adapter_config.json").exists()
-        has_weights = (d / "adapter_model.safetensors").exists() or (d / "pytorch_lora_weights.safetensors").exists()
-        if not has_config or not has_weights:
-            continue
-        weights_path = d / "adapter_model.safetensors" if (d / "adapter_model.safetensors").exists() else d / "pytorch_lora_weights.safetensors"
-        meta = {}
-        meta_path = d / "meta.json"
-        if meta_path.exists():
-            try:
-                meta = json.loads(meta_path.read_text())
-            except json.JSONDecodeError:
-                pass
-        model_size = weights_path.stat().st_size / (1024 * 1024)
-        results.append(LoRAModel(
-            name=d.name,
-            display_name=meta.get("display_name", d.name),
-            trigger_words=meta.get("trigger_words", ""),
-            strength=meta.get("recommended_strength", 1.0),
-            size_mb=round(model_size, 1),
-            description=meta.get("description", ""),
-        ))
-    return results[offset:offset + limit]
+    return scan_loras(_find_lora_dir())[offset:offset + limit]
 
 
 # --- Presets ---
@@ -389,65 +360,7 @@ async def get_generation_image(
     if not path.exists():
         raise HTTPException(404, "Image file not found")
 
-    format_map = {
-        "png": "image/png",
-        "jpeg": "image/jpeg",
-        "jpg": "image/jpeg",
-        "webp": "image/webp",
-    }
-
-    # If no format conversion requested, serve the original file
-    if not format or format.lower() not in format_map:
-        # Determine media type from file extension
-        ext = path.suffix.lower().lstrip(".")
-        media_type = format_map.get(ext, "image/png")
-        return FileResponse(
-            str(path),
-            media_type=media_type,
-            filename=path.name,
-            content_disposition_type="inline",
-        )
-
-    output_format = format.lower()
-    if output_format not in format_map:
-        raise HTTPException(422, f"Unsupported format '{format}'. Use: png, jpeg, webp")
-
-    # If requested format matches source, serve directly
-    source_ext = path.suffix.lower().lstrip(".")
-    if output_format in (source_ext,) or (output_format == "jpg" and source_ext == "jpeg"):
-        media_type = format_map.get(source_ext, "image/png")
-        return FileResponse(
-            str(path),
-            media_type=media_type,
-            filename=path.name,
-            content_disposition_type="inline",
-        )
-
-    # Convert to requested format using Pillow
-    try:
-        img = Image.open(str(path))
-        buf = io.BytesIO()
-        # Ensure RGB mode for JPEG (no alpha channel support)
-        if output_format in ("jpeg", "jpg") and img.mode in ("RGBA", "P"):
-            img = img.convert("RGB")
-        img.save(buf, format=output_format.upper() if output_format != "jpg" else "JPEG")
-        return Response(
-            content=buf.getvalue(),
-            media_type=format_map[output_format],
-            headers={
-                "Content-Disposition": f"inline; filename=\"{path.stem}.{output_format}\"",
-                "X-Output-Format": output_format,
-            },
-        )
-    except Exception as e:
-        logger.error("Image format conversion failed for %s: %s", gen_id, e)
-        # Fallback to original file
-        return FileResponse(
-            str(path),
-            media_type="image/png",
-            filename=path.name,
-            content_disposition_type="inline",
-        )
+    return serve_image_with_format(path, format, fallback_on_error=True)
 
 
 @router.get("/image/generate/{gen_id}/thumbnail/{index}")
